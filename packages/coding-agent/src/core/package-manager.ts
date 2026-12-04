@@ -792,16 +792,25 @@ function applyPatterns(allPaths: string[], patterns: string[], baseDir: string):
 
 function applyAutoloadDisabledPatterns(allPaths: string[], patterns: string[], baseDir: string): Map<string, boolean> {
 	const result = new Map<string, boolean>();
+	// 查找filter里面配置的文件pattern
 	for (const pattern of patterns) {
+		// 去掉规则前缀，得到要匹配的目标
+		// "+extensions/a.ts" → "extensions/a.ts"
+		// "!extensions/*.ts" → "extensions/*.ts"
 		const target = pattern.slice(
 			pattern.startsWith("+") || pattern.startsWith("-") || pattern.startsWith("!") ? 1 : 0,
 		);
+		// 如果不是以-或者!开头的，说明是启用的
 		const enabled = !pattern.startsWith("-") && !pattern.startsWith("!");
+		// 如果是+ 或者 -开头的，说明是精确的，没有通配符
 		const exact = pattern.startsWith("+") || pattern.startsWith("-");
+		// 遍历需要匹配的文件
 		for (const filePath of allPaths) {
 			if (
+				// 根据是否精确，来决定匹配对应的路径
 				exact ? matchesAnyExactPattern(filePath, [target], baseDir) : matchesAnyPattern(filePath, [target], baseDir)
 			) {
+				// 如果匹配到了，将对应的启用或者禁用标识设置进去
 				result.set(filePath, enabled);
 			}
 		}
@@ -918,12 +927,15 @@ export class DefaultPackageManager implements PackageManager {
 	}
 
 	async resolve(onMissing?: (source: string) => Promise<MissingSourceAction>): Promise<ResolvedPaths> {
+		// 创建累加器，用于存储extension skill prompt theme
 		const accumulator = this.createAccumulator();
+		// 获取全局配置和项目配置
 		const globalSettings = this.settingsManager.getGlobalSettings();
 		const projectSettings = this.settingsManager.getProjectSettings();
 
 		// Collect all packages with scope (project first so cwd resources win collisions)
 		const allPackages: Array<{ pkg: PackageSource; scope: SourceScope }> = [];
+		// 将所有可能的package都保存起来，并标注来源
 		for (const pkg of projectSettings.packages ?? []) {
 			allPackages.push({ pkg, scope: "project" });
 		}
@@ -932,7 +944,10 @@ export class DefaultPackageManager implements PackageManager {
 		}
 
 		// Dedupe: project scope wins over global for same package identity
+		// 对packages去重，相同的package，project的优先级高于global的，
+		// 如果project的autoload为false的话，那么认为它和global的是不一样的，且要放在global的前面
 		const packageSources = this.dedupePackages(allPackages);
+		// 解析packagesSources
 		await this.resolvePackageSources(packageSources, accumulator, onMissing);
 
 		const globalBaseDir = this.agentDir;
@@ -1285,26 +1300,48 @@ export class DefaultPackageManager implements PackageManager {
 		onMissing?: (source: string) => Promise<MissingSourceAction>,
 	): Promise<void> {
 		for (const { pkg, scope } of sources) {
+			/**
+			 * pkg为对象的时候结构如下：同时指定资源筛选规则
+			 * {
+			 *     source: "npm:my-pi-tools",
+			 *     extensions: ["extensions/read.ts"],
+			 *     skills: [],
+			 * }
+			 */
+			// 获取pkg的source字符串，也就是指向资源的地址，可能是local npm 或者 git
+			// 这里表示包实际在哪里，比如npm:my-pi-tools
 			const sourceStr = typeof pkg === "string" ? pkg : pkg.source;
+			// 判断pkg里面是否存在filter，即是不是object，如果是的话，内部会有自身限制的extension skill prompt theme
+			// 决定包里面哪些资源要启用
 			const filter = typeof pkg === "object" ? pkg : undefined;
+			// 找到那些autoload=false的pkg的user范围的pkg，因为要根据project的配置去更新user配置里面的文件的启用禁用
 			const deltaBase = this.findAutoloadDeltaBase(pkg, scope, sources);
+			// 分别获取这份pkg的source和scope，如果deltaBase存在，拿到的就是user级别的source和scope
 			const resolvedSource = deltaBase?.source ?? sourceStr;
 			const resolvedScope = deltaBase?.scope ?? scope;
+			// 根据source进行解析，解析为对应类型的source
 			const parsed = this.parseSource(resolvedSource);
+			// 创建路径的元数据对象
 			const metadata: PathMetadata = { source: sourceStr, scope, origin: "package" };
 
+			// 如果是local类型的source
 			if (parsed.type === "local") {
+				// 根据范围类型找到对应的基础路径，是cwd还是agentDir
 				const baseDir = this.getBaseDirForScope(resolvedScope);
+				// 然后解析local的extensionSource
 				this.resolveLocalExtensionSource(parsed, accumulator, filter, metadata, baseDir);
 				continue;
 			}
 
 			const installMissing = async (): Promise<boolean> => {
+				// 离线模式不安装，直接返回false
 				if (isOfflineModeEnabled()) return false;
+				// 没有onMissing，直接尝试安装
 				if (!onMissing) {
 					await this.installParsedSource(parsed, resolvedScope);
 					return true;
 				}
+				// 执行onmissing，根据回调结果决定如何处理
 				const action = await onMissing(resolvedSource);
 				if (action === "skip") return false;
 				if (action === "error") throw new Error(`Missing source: ${resolvedSource}`);
@@ -1312,31 +1349,52 @@ export class DefaultPackageManager implements PackageManager {
 				return true;
 			};
 
+			// 如果npm类型的source
 			if (parsed.type === "npm") {
+				// 获取到npm对应的安装路径
+				// 典型安装路径是
+				// user：
+				// agentDir/npm/node_modules/包名
+				//
+				// project：
+				// cwd/.pi/npm/node_modules/包名
+				//
+				// temporary：
+				// pi 管理的临时缓存目录
 				let installedPath = this.getNpmInstallPath(parsed, resolvedScope);
+				// 判断是否需要安装对应的依赖
 				const needsInstall =
+					// 检查地址是否存在，版本是否符合
 					!existsSync(installedPath) || !(await this.installedNpmMatchesConfiguredVersion(parsed, installedPath));
+				// 进行安装
 				if (needsInstall) {
 					const installed = await installMissing();
 					if (!installed) continue;
 					installedPath = this.getNpmInstallPath(parsed, resolvedScope);
 				}
+				// 然后将安装目录存入metadata
 				metadata.baseDir = installedPath;
 				metadata.packageRoot = installedPath;
+				// 收集pkg对应的资源
 				this.collectPackageResources(installedPath, accumulator, filter, metadata);
 				continue;
 			}
 
+			// 如果是git类型的source
 			if (parsed.type === "git") {
+				// 获取git的安装路径
+				// 用户级和项目级的git包不会每次解析都刷新
 				const installedPath = this.getGitInstallPath(parsed, resolvedScope);
 				if (!existsSync(installedPath)) {
 					const installed = await installMissing();
 					if (!installed) continue;
 				} else if (resolvedScope === "temporary" && !parsed.pinned && !isOfflineModeEnabled()) {
+					// 只有临时来源 未固定版本且不是离线模式的情况下，才刷新
 					await this.refreshTemporaryGitSource(parsed, resolvedSource);
 				}
 				metadata.baseDir = installedPath;
 				metadata.packageRoot = installedPath;
+				// 从安装路径中收集对应的资源
 				this.collectPackageResources(installedPath, accumulator, filter, metadata);
 			}
 		}
@@ -1348,6 +1406,7 @@ export class DefaultPackageManager implements PackageManager {
 		sources: Array<{ pkg: PackageSource; scope: SourceScope }>,
 	): { source: string; scope: SourceScope } | undefined {
 		if (scope !== "project" || typeof pkg !== "object" || pkg.autoload !== false) return undefined;
+		// 找到数组中是user范围的identity一样的pkg，构建pkgSource返回
 		const identity = this.getPackageIdentity(pkg.source, scope);
 		const userEntry = sources.find(
 			(entry) =>
@@ -1364,22 +1423,29 @@ export class DefaultPackageManager implements PackageManager {
 		metadata: PathMetadata,
 		baseDir: string,
 	): void {
+		// 找到对应的本地路径
 		const resolved = this.resolvePathFromBase(source.path, baseDir);
+		// 如果不存在，直接返回
 		if (!existsSync(resolved)) {
 			return;
 		}
 
 		try {
 			const stats = statSync(resolved);
+			// 如果路径是文件
 			if (stats.isFile()) {
 				metadata.baseDir = dirname(resolved);
+				// 解析并添加到extensions中
 				this.addResource(accumulator.extensions, resolved, metadata, true);
 				return;
 			}
+			// 如果路径是文件夹
 			if (stats.isDirectory()) {
 				metadata.baseDir = resolved;
 				metadata.packageRoot = resolved;
+				// 收集pkg的resources
 				const resources = this.collectPackageResources(resolved, accumulator, filter, metadata);
+				// 如果不存在resources，添加到extensions中，这种情况一般是目录下只有index.ts，后续扩展加载器再解析入口
 				if (!resources) {
 					this.addResource(accumulator.extensions, resolved, metadata, true);
 				}
@@ -1478,29 +1544,40 @@ export class DefaultPackageManager implements PackageManager {
 	}
 
 	private parseSource(source: string): ParsedSource {
+		// 如果是以npm开头的
 		if (source.startsWith("npm:")) {
+			// 删除掉npm
 			const spec = source.slice("npm:".length).trim();
+			// 获取npm的name和version
 			const { name, version } = this.parseNpmSpec(spec);
+			// 构建npm source返回
 			return {
 				type: "npm",
 				spec,
 				name,
 				version,
+				// 判断是否是版本范围
 				range: getNpmVersionRange(version),
+				// 判断是否是准确的版本
 				pinned: isExactNpmVersion(version),
 			};
 		}
 
+		// 判断是否是local类型的路径，如果是
 		if (isLocalPath(source)) {
+			// 构建local source返回
 			return { type: "local", path: source };
 		}
 
 		// Try parsing as git URL
+		// 判断是否是git类型的路径，如果是
 		const gitParsed = parseGitUrl(source);
 		if (gitParsed) {
+			// 返回git source返回
 			return gitParsed;
 		}
 
+		// 兜底按照local source返回
 		return { type: "local", path: source };
 	}
 
@@ -2217,25 +2294,35 @@ export class DefaultPackageManager implements PackageManager {
 		filter: PackageFilter | undefined,
 		metadata: PathMetadata,
 	): boolean {
+		// 这个方法决定找到包的根目录后，读取哪些文件
+		// 有筛选对象的时候走if里面的逻辑
 		if (filter) {
 			for (const resourceType of RESOURCE_TYPES) {
 				const patterns = filter[resourceType];
 				const target = this.getTargetMap(accumulator, resourceType);
+				// 三个分支是三种处理模式，局部调整、完整筛选、使用默认
+				// 局部调整，不是从全部资源里面筛选，只处理规则命中的文件。而且是用project的配置来启用和禁用user的文件
 				if (filter.autoload === false) {
 					this.applyPackageDeltaFilter(packageRoot, patterns ?? [], resourceType, target, metadata);
 				} else if (patterns !== undefined) {
+					// 完整筛选，对应的文件要完整符合pattern里面的格式，如果patterns数组为空，那么一个都不会启用。
+					// 这个分支没命中pattern，等于禁用，而上一步没命中pattern就不做处理
 					this.applyPackageFilter(packageRoot, patterns, resourceType, target, metadata);
 				} else {
+					// 当patterns为undefined的时候，说明使用默认加载的文件，不做任何过滤
 					this.collectDefaultResources(packageRoot, resourceType, target, metadata);
 				}
 			}
 			return true;
 		}
 
+		// 尝试去目录下的package.json里面找pi属性，查找pi属性下面的extensions skills prompts themes属性
 		const manifest = readPiManifest(join(packageRoot, "package.json"));
+		// 如果存在pi属性
 		if (manifest) {
 			for (const resourceType of RESOURCE_TYPES) {
 				const entries = manifest[resourceType as keyof PiManifest];
+				// 按声明进行收集
 				this.addManifestEntries(
 					entries,
 					packageRoot,
@@ -2247,13 +2334,17 @@ export class DefaultPackageManager implements PackageManager {
 			return true;
 		}
 
+		// 如果没有pi声明
 		let hasAnyDir = false;
 		for (const resourceType of RESOURCE_TYPES) {
+			// 扫描路径下的extensions/ skills/ prompts/ themes/目录
 			const dir = join(packageRoot, resourceType);
 			if (existsSync(dir)) {
 				// Collect all files from the directory (all enabled by default)
+				// 收集资源文件
 				const files = collectResourceFiles(dir, resourceType);
 				for (const f of files) {
+					// 添加到累加器对应的类型中
 					this.addResource(this.getTargetMap(accumulator, resourceType), f, metadata, true);
 				}
 				hasAnyDir = true;
@@ -2293,6 +2384,7 @@ export class DefaultPackageManager implements PackageManager {
 	): void {
 		const { allFiles } = this.collectManifestFiles(packageRoot, resourceType);
 
+		// 如果pattern里面是空的话，将所有文件都设置为禁用
 		if (userPatterns.length === 0) {
 			// Empty array explicitly disables all resources of this type
 			for (const f of allFiles) {
@@ -2302,8 +2394,10 @@ export class DefaultPackageManager implements PackageManager {
 		}
 
 		// Apply user patterns
+		// 应用pattern进行过滤
 		const enabledByUser = applyPatterns(allFiles, userPatterns, packageRoot);
 
+		// 将启用状态更新进去
 		for (const f of allFiles) {
 			const enabled = enabledByUser.has(f);
 			this.addResource(target, f, metadata, enabled);
@@ -2317,12 +2411,16 @@ export class DefaultPackageManager implements PackageManager {
 		target: Map<string, { metadata: PathMetadata; enabled: boolean }>,
 		metadata: PathMetadata,
 	): void {
+		// 如果pattern是空的，直接返回
 		if (userPatterns.length === 0) {
 			return;
 		}
 
+		// 从package.json里面以及目录里面找对应resourceType的文件
 		const { allFiles } = this.collectManifestFiles(packageRoot, resourceType);
+		// 根据patterns匹配每个文件的启用或禁用
 		const enabledByUser = applyAutoloadDisabledPatterns(allFiles, userPatterns, packageRoot);
+		// 存入到累加器对应的map中
 		for (const [filePath, enabled] of enabledByUser) {
 			this.addResource(target, filePath, metadata, enabled);
 		}

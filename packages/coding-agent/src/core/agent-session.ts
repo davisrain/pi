@@ -452,9 +452,11 @@ export class AgentSession {
 
 	constructor(config: AgentSessionConfig) {
 		this.agent = config.agent;
+		// 用于管理agent会话的管理器
 		this.sessionManager = config.sessionManager;
 		this.settingsManager = config.settingsManager;
 		this._scopedModels = config.scopedModels ?? [];
+		// 资源加载器，用于加载扩展extension等信息
 		this._resourceLoader = config.resourceLoader;
 		this._customTools = config.customTools ?? [];
 		this._cwd = config.cwd;
@@ -464,6 +466,7 @@ export class AgentSession {
 			this._cacheWarmer.onWarmed = (entry) => this._emit({ type: "entry_appended", entry });
 		}
 		this._extensionRunnerRef = config.extensionRunnerRef;
+		// 初始化激活的工具名称
 		this._initialActiveToolNames = config.initialActiveToolNames;
 		this._allowedToolNames = config.allowedToolNames ? new Set(config.allowedToolNames) : undefined;
 		this._excludedToolNames = config.excludedToolNames ? new Set(config.excludedToolNames) : undefined;
@@ -474,16 +477,20 @@ export class AgentSession {
 		// (session persistence, extensions, auto-compaction, retry logic)
 		// 给agent注册listener，用于监听消息事件，然后更新entries中的消息
 		this._unsubscribeAgent = this.agent.subscribe(this._handleAgentEvent);
+		// 装饰agent的beforeToolCall和afterToolCall方法
 		this._installAgentToolHooks();
 		// 装饰agent的prepareNextTurn方法
 		this._installAgentNextTurnRefresh();
 		// 装饰agent的prepareRequest方法
 		this._installAgentRequestProjection();
+		// 装饰agent的finishTurn方法
 		this._installAgentBoundaryHooks();
-		// 用于装饰agent的transformContext方法
+		// 用于装饰agent的transformContext方法，用于隐藏那些在system message中被设置为hidden的工具
 		this._installHiddenDeclarationsProjection();
+		// 装饰agent的transformContext，如果存在forceSystemPrompt，将所有systemMessage整合为一个，然后content替换为forceSystemPrompt的内容
 		this._installAgentForcedPromptProjection();
 
+		// 构建runtime，会在这个方法里面构建extensionRunner（这个玩意儿很重要），并且加载所有注册的扩展，
 		this._buildRuntime({
 			activeToolNames: this._initialActiveToolNames,
 			includeAllExtensionTools: true,
@@ -629,12 +636,14 @@ export class AgentSession {
 		{ toolCall, args }: BeforeToolCallContext,
 		parentToolCallId?: string,
 	): Promise<BeforeToolCallResult | undefined> {
+		// 查看扩展是否存在tool_call的handler，如果没有，直接返回undefined
 		const runner = this._extensionRunner;
 		if (!runner.hasHandlers("tool_call")) {
 			return undefined;
 		}
 
 		try {
+			// 执行扩展的tool_call方法
 			return await runner.emitToolCall({
 				type: "tool_call",
 				toolName: toolCall.name,
@@ -655,6 +664,7 @@ export class AgentSession {
 		{ toolCall, args, result, isError }: AfterToolCallContext,
 		parentToolCallId?: string,
 	): Promise<AfterToolCallResult | undefined> {
+		// 如果扩展存在tool_result的handler，执行
 		const runner = this._extensionRunner;
 		const hookResult = runner.hasHandlers("tool_result")
 			? await runner.emitToolResult({
@@ -671,14 +681,19 @@ export class AgentSession {
 				})
 			: undefined;
 
+		// 下面的逻辑都是对最终内容中的图片做规范化
+		// 选择扩展修改后的内容，否则使用原结果
 		const content = hookResult?.content ?? result.content ?? [];
 		// Runs after the extension hook so images injected or replaced by extensions are normalized too.
+		// 获取模型输入限制中图片的resize参数
 		const resizeOptions = this._limitsModel()?.inputLimits?.images?.resize;
+		// 尝试对图片进行规范化
 		const normalizedContent = await normalizeToolResultImages(content, {
 			autoResizeImages: this.settingsManager.getImageAutoResize(),
 			...(resizeOptions ? { resizeOptions } : {}),
 		});
 
+		// 有变化才会覆盖结果
 		if (!hookResult && normalizedContent === content) {
 			return undefined;
 		}
@@ -850,10 +865,14 @@ export class AgentSession {
 		message: AssistantMessage,
 		toolResults: ToolResultMessage[],
 	): Promise<boolean> {
+		// 根据ai message的stopReason给_lastActivityOutcome赋值
 		this._lastActivityOutcome =
 			message.stopReason === "aborted" ? "aborted" : message.stopReason === "error" ? "error" : "completed";
+		// 根据message找到对应的持久化的entry的id
 		const messageEntryId = this._findPersistedMessageEntryId(message);
+		// 如果extensionRunner不存在turn_end的handler，那么直接返回false
 		if (!this._extensionRunner.hasHandlers("turn_end")) return false;
+		// 如果没有找到messageEntryId的话，给extensionRunner发送错误事件
 		if (!messageEntryId) {
 			this._extensionRunner.emitError({
 				extensionPath: "<boundary>",
@@ -862,10 +881,13 @@ export class AgentSession {
 			});
 			return false;
 		}
+		// 找到所有工具结果消息对应的entryId
 		const toolResultEntryIds = toolResults.flatMap((result) => {
 			const entryId = this._findPersistedMessageEntryId(result);
 			return entryId ? [entryId] : [];
 		});
+		// 调用extensionRunner的turn_end对应的handler
+		// 收集这些拓展提出的变更entries
 		const boundary = await this._extensionRunner.emitBoundary(
 			{
 				type: "turn_end",
@@ -878,7 +900,10 @@ export class AgentSession {
 			},
 			(entries) => this._buildBoundaryContext(entries, "turn_end"),
 		);
+		// 提交扩展产出的变更entries
 		this._commitBoundaryDrafts(boundary.entries);
+		// 如果扩展提出了要继续请求，但没有继续请求的上下文，那么也会直接返回false
+		// 这里buildBoundaryContext传入的是空数组，那么只会去判断队列中是否存在消息
 		if (boundary.continue && !this._buildBoundaryContext([], "turn_end").canContinue) {
 			this._reportInvalidBoundaryContinuation("turn_end");
 			return false;
@@ -889,10 +914,15 @@ export class AgentSession {
 	private _installAgentBoundaryHooks(): void {
 		const previousFinishTurn = this.agent.finishTurn;
 		this.agent.finishTurn = async (turn, signal) => {
+			// 将turn里面的AI message放进_boundaryDispatchedMessages数组中
 			this._boundaryDispatchedMessages.add(turn.message);
+			// 根据extension注册的handler来决定是否要继续turn
 			const extensionContinue = await this._dispatchTurnEndBoundary(turn.message, turn.toolResults);
+			// 执行以前的finishTurn函数
 			const previousDecision = await previousFinishTurn?.(turn, signal);
+			// 如果以前函数的调用结果是end，那么直接返回以前的决定
 			if (previousDecision?.action === "end") return previousDecision;
+			// 如果扩展的结果是continue或者以前的结果是continue，返回action为continue，表示继续进行下一个turn
 			if (extensionContinue || previousDecision?.action === "continue") return { action: "continue" };
 			return undefined;
 		};
@@ -1016,18 +1046,29 @@ export class AgentSession {
 		drafts: SessionBoundaryDraft[],
 		boundary: "turn_end" | "agent_before_settle",
 	): BoundaryContextPreview {
+		// 创建一个session的内存副本，然后应用drafts草稿，再生成投影
 		const projection = this._createBoundaryPreviewManager(drafts).buildSessionProjection();
+		// 取出在队列中等待的消息和pending的自定义消息
 		const pendingMessages = this._getPendingBoundaryMessages();
+		// 将投影里面的消息转换成llm消息
 		const llmMessages = convertToLlm(projection.messages);
+		// 获取最后一个llm消息的角色
 		const finalRole = llmMessages[llmMessages.length - 1]?.role;
+		// 判断投影里面的消息是否存在不是SystemMessage的其他消息
 		const hasNonSystemContext = llmMessages.some((message) => message.role !== "system");
+		// 如果存在非系统消息且最后一个消息不是ai message，说明可以继续请求llm
 		const contextCanContinue = hasNonSystemContext && finalRole !== "assistant";
+		// 判断pending的自定义消息数量是否大于0
 		const pendingCustomContext = this._pendingCustomMessages.length > 0;
 		return {
 			contextEntries: projection.entries,
 			contextMessages: projection.messages,
 			llmMessages,
 			pendingMessages,
+			// 最终根据context判断出是否能继续请求llm，满足以下任意条件即可：
+			// 1、投影中存在非system message且最后一个消息不是ai message
+			// 2、存在pending的自定义消息
+			// 3、边界是turn_end的时候，队列有消息；其他情况还需要保证最后一个消息是ai message
 			canContinue:
 				contextCanContinue ||
 				pendingCustomContext ||
@@ -1038,8 +1079,11 @@ export class AgentSession {
 	}
 
 	private _commitBoundaryDrafts(drafts: SessionBoundaryDraft[]): void {
+		// 将这些变更草稿提交到session中
 		const appended = this._applyBoundaryDrafts(this.sessionManager, drafts);
+		// 然后同步agent state中的messages为更新后的投影messages
 		this._refreshFinalizedContext();
+		// 发送添加entry的事件
 		for (const entry of appended) this._emit({ type: "entry_appended", entry });
 	}
 
@@ -1227,16 +1271,22 @@ export class AgentSession {
 	}
 
 	private _findPersistedMessageEntryId(message: AgentMessage): string | undefined {
+		// 先尝试从缓存里面获取
 		const mapped = this._entryIdsByMessage.get(message);
 		if (mapped) return mapped;
+		// 否则获取到对应的entry分支数组，在数组里面找到对应的message，然后获取它的entryId
 		for (const entry of [...this.sessionManager.getBranch()].reverse()) {
 			if (entry.type === "message" && entry.message === message) return entry.id;
 		}
 
+		// 找到message在agent state的messages数组里面的下标
 		const messageIndex = this.agent.state.messages.indexOf(message);
+		// 如果消息不存在于agent的state中，直接返回undefined
 		if (messageIndex < 0) return undefined;
+		// 获取session投影
 		const projection = this.sessionManager.buildSessionProjection();
 		let projectedIndex = 0;
+		// 从投影里面的entries的messages数组查找，找到对应的messageIndex的entry，然后将它的entryId存入缓存并返回
 		for (const entry of projection.entries) {
 			for (let i = 0; i < entry.messages.length; i++) {
 				if (projectedIndex === messageIndex) {
@@ -3642,21 +3692,28 @@ export class AgentSession {
 		flagValues?: Map<string, boolean | string>;
 		includeAllExtensionTools?: boolean;
 	}): void {
+		// 从配置管理器中获取是否要对图片进行自动resize
 		const autoResizeImages = this.settingsManager.getImageAutoResize();
+		// bash命令是否加固定前缀
 		const shellCommandPrefix = this.settingsManager.getShellCommandPrefix();
+		// bash命令使用哪个shell
 		const shellPath = this.settingsManager.getShellPath();
+		// 根据baseToolsOverride构建出baseToolDefinitions
 		const baseToolDefinitions = this._baseToolsOverride
 			? Object.fromEntries(
 					Object.entries(this._baseToolsOverride).map(([name, tool]) => [
 						name,
+						// 根据agentTool创建出对应的ToolDefinition
 						createToolDefinitionFromAgentTool(tool),
 					]),
 				)
+			// 如果没有baseToolsOverride的话，构建所有的toolDefinition，包含read write bash...等命令
 			: createAllToolDefinitions(this._cwd, {
 					read: { autoResizeImages },
 					bash: { commandPrefix: shellCommandPrefix, shellPath },
 				});
 
+		// 构建baseToolDefinitions的map
 		this._baseToolDefinitions = new Map(
 			Object.entries(baseToolDefinitions).map(([name, tool]) => [name, tool as ToolDefinition]),
 		);

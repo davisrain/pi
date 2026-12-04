@@ -34,15 +34,18 @@ export async function normalizeToolResultImages(
 	let changed = false;
 
 	for (const block of content) {
+		// 不是图像内容，直接放进数组准备返回
 		if (block.type !== "image") {
 			normalized.push(block);
 			continue;
 		}
 
+		// 处理图像内容
 		const processed = await processImage(Buffer.from(block.data, "base64"), block.mimeType, {
 			autoResizeImages,
 			resizeOptions: options?.resizeOptions,
 		});
+		// 如果处理失败了，把原内容放进去作为兜底
 		if (!processed.ok) {
 			// Unlike `read`, keep the original block. The tool already produced this image and the
 			// failure may just be an unavailable image backend, so passing it through preserves the
@@ -51,11 +54,13 @@ export async function normalizeToolResultImages(
 			continue;
 		}
 
+		// 如果处理完成后如果没有变化，不处理
 		if (processed.data === block.data && processed.mimeType === block.mimeType && processed.hints.length === 0) {
 			normalized.push(block);
 			continue;
 		}
 
+		// 如果存在变化，新建一个image content，如果存在提示内容，添加一个text类型的block进去
 		normalized.push({ type: "image", data: processed.data, mimeType: processed.mimeType });
 		if (processed.hints.length > 0) {
 			normalized.push({ type: "text", text: processed.hints.join("\n") });

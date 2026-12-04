@@ -315,29 +315,41 @@ export function validateToolCall(tools: Tool[], toolCall: ToolCall): any {
  * @throws Error with formatted message if validation fails
  */
 export function validateToolArguments(tool: Tool, toolCall: ToolCall): any {
+	// 深拷贝参数，避免修改原始工具调用记录
 	const args = structuredClone(toolCall.arguments);
+	// 把部分可选的null当成没传
 	normalizeOptionalNulls(args, tool.parameters as JsonSchemaObject);
+	// 尝试转换类型
 	Value.Convert(tool.parameters, args);
 
+	// 获取并复用schema校验器
 	const validator = getValidator(tool.parameters);
+	// 对于没有旧版TypeBox Symbol标记的Schema
 	if (!Object.getOwnPropertySymbols(tool.parameters).includes(TYPEBOX_KIND)) {
+		// 执行不同jsonSchema对象的转换
 		const coerced = coerceWithJsonSchema(args, tool.parameters as JsonSchemaObject);
+		// 如果转换之后不相等
 		if (coerced !== args) {
+			// 将args里面的不为null的属性替换成coerced里面的
 			if (typeof args === "object" && args !== null && typeof coerced === "object" && coerced !== null) {
 				for (const key of Object.keys(args)) {
 					delete args[key];
 				}
 				Object.assign(args, coerced);
 			} else {
+				// 无法通过修改属性更新args，直接返回选中的值
+				// 比如直接把"42"变成了42，那就不是object了，不能修改属性
 				return validator.Check(coerced) ? coerced : args;
 			}
 		}
 	}
 
+	// 校验成功返回参数
 	if (validator.Check(args)) {
 		return args;
 	}
 
+	// 校验失败报错
 	const errors =
 		validator
 			.Errors(args)

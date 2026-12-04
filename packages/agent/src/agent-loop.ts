@@ -270,7 +270,7 @@ async function runLoop(
 			}
 
 			// Stream assistant response
-			// 这里就是实际的调用llm的地方，并返回ai message
+			// 这里就是实际的调用llm的地方，并返回对应的ai message
 			const message = await streamAssistantResponse(currentContext, config, signal, emit, streamFunction);
 			// 将ai message放入newMessages数组中
 			newMessages.push(message);
@@ -293,7 +293,7 @@ async function runLoop(
 			}
 
 			// Check for tool calls
-			// 如果正常返回了消息，检查是否带有toolCalls
+			// 如果正常返回了消息，筛选出消息中是toolCall类型的content
 			const toolCalls = message.content.filter((c) => c.type === "toolCall");
 
 			const toolResults: ToolResultMessage[] = [];
@@ -324,9 +324,12 @@ async function runLoop(
 
 			// 构造lastCompletedTurn对象
 			lastCompletedTurn = {
+				// AI message
 				message,
+				// 工具调用的结果ToolResultMessage数组
 				toolResults,
 				context: currentContext,
+				// 本次turn新增的message数组
 				newMessages,
 			};
 			// 调用config的finishTurn决定是否还要继续调用下一次turn
@@ -363,6 +366,7 @@ async function runLoop(
 		}
 
 		// No natural request was selected, so fulfill the continuation decision with one context-only turn.
+		// 如果没有followup的消息，但是finishTurn是要求继续请求llm的话，也继续请求，然后将标识重新设置为false
 		if (explicitContinuation) {
 			explicitContinuation = false;
 			continue;
@@ -507,7 +511,9 @@ async function streamAssistantResponse(
 		switch (event.type) {
 			// 如果是start类型的event
 			case "start":
-				// 获取部分消息
+				// 获取事件里面的partial，这个partial就是提前创建好的AIMessage，只不过它的content里面现在还没有任何值。
+				// 在stream函数里面会随着llm返回的遍历，而不停地向这个AIMessage的content里面填值，然后再通过event-stream发送event来通知到消费者。
+				// 可以参考anthropic-messages.ts里面的stream方法的实现
 				partialMessage = event.partial;
 				// 放入到AgentContext上下文的消息数组中
 				context.messages.push(partialMessage);
@@ -515,7 +521,7 @@ async function streamAssistantResponse(
 				// 发送message_start事件
 				await emit({ type: "message_start", message: { ...partialMessage } });
 				break;
-
+			// 如果以下的这些事件类型，说明是有消息block添加到AI message的content中了
 			case "text_start":
 			case "text_delta":
 			case "text_end":
@@ -541,7 +547,7 @@ async function streamAssistantResponse(
 			// 当事件类型是done或者error的情况
 			case "done":
 			case "error": {
-				// 调用result函数拿到最终的消息
+				// 调用result函数拿到最终的消息，并且是添加了thinkingLevel属性的
 				const finalMessage = await result();
 				// 如果已经将partial消息添加到消息数组了，使用finalMessage替换它，否则将finalMessage添加到数组末尾
 				if (addedPartial) {
@@ -583,25 +589,34 @@ async function failToolCallsFromTruncatedMessage(
 	emit: AgentEventSink,
 ): Promise<ExecutedToolCallBatch> {
 	const messages: ToolResultMessage[] = [];
+	// 遍历toolCalls，为每个ToolCall都生成一个报错的ToolResultMessage
 	for (const toolCall of toolCalls) {
+		// 发送tool_execution_start事件
 		await emit({
 			type: "tool_execution_start",
 			toolCallId: toolCall.id,
 			toolName: toolCall.name,
 			args: toolCall.arguments,
 		});
+		// 创建一个ToolCall的outcome对象返回
 		const finalized: FinalizedToolCallOutcome = {
 			toolCall,
+			// 使用报错信息创建一个AgentToolResult对象
 			result: createErrorToolResult(
 				`Tool call "${toolCall.name}" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments.`,
 			),
 			isError: true,
 		};
+		// 发送tool_execution_end事件，并且将AgentToolResult也包装到事件里面发送出去
 		await emitToolExecutionEnd(finalized, emit);
+		// 根据AgentToolResult创建ToolResultMessage
 		const toolResultMessage = createToolResultMessage(finalized);
+		// 发送消息的开始和结束事件
 		await emitToolResultMessage(toolResultMessage, emit);
+		// 将其放入到ToolResult消息数组里面
 		messages.push(toolResultMessage);
 	}
+	// 返回消息数组
 	return { messages, terminate: false };
 }
 
@@ -615,13 +630,18 @@ async function executeToolCalls(
 	signal: AbortSignal | undefined,
 	emit: AgentEventSink,
 ): Promise<ExecutedToolCallBatch> {
+	// 这里又从ai message中过滤出类型为toolCall的content block。todo 这里为什么要重新过滤一遍
 	const toolCalls = assistantMessage.content.filter((c) => c.type === "toolCall");
+	// 判断这些需要调用的toolCalls里面是否存在需要串行调用的工具
 	const hasSequentialToolCall = toolCalls.some(
 		(tc) => currentContext.tools?.find((t) => t.name === tc.name)?.executionMode === "sequential",
 	);
+	// 如果配置里面执行工具是串行（默认是并行的） 或者 存在工具需要串行执行
 	if (config.toolExecution === "sequential" || hasSequentialToolCall) {
+		// 串行调用工具
 		return executeToolCallsSequential(currentContext, assistantMessage, toolCalls, config, signal, emit);
 	}
+	// 否则并行调用工具
 	return executeToolCallsParallel(currentContext, assistantMessage, toolCalls, config, signal, emit);
 }
 
@@ -696,7 +716,9 @@ async function executeToolCallsParallel(
 ): Promise<ExecutedToolCallBatch> {
 	const finalizedCalls: FinalizedToolCallEntry[] = [];
 
+	// 遍历toolCalls
 	for (const toolCall of toolCalls) {
+		// 发送tool_execution_start事件
 		await emit({
 			type: "tool_execution_start",
 			toolCallId: toolCall.id,
@@ -704,14 +726,19 @@ async function executeToolCallsParallel(
 			args: toolCall.arguments,
 		});
 
+		// 准备toolCall，里面逻辑涉及准备和验证工具参数，并且会调用config中的beforeToolCall的钩子函数
 		const preparation = await prepareToolCall(currentContext, assistantMessage, toolCall, config, signal);
+		// 如果是立即返回的ToolCallOutcome，那么已经存在AgentToolResult
 		if (preparation.kind === "immediate") {
+			// 创建AgentToolCallOutcome返回
 			const finalized = {
 				toolCall,
 				result: preparation.result,
 				isError: preparation.isError,
 			} satisfies FinalizedToolCallOutcome;
+			// 发送tool_execution_end事件
 			await emitToolExecutionEnd(finalized, emit);
+			// 将outcome放入数组收集起来
 			finalizedCalls.push(finalized);
 			if (signal?.aborted) {
 				break;
@@ -719,7 +746,10 @@ async function executeToolCallsParallel(
 			continue;
 		}
 
+		// 如果不是立即返回的，就会执行实际的工具调用了
+		// 添加一个异步方法的调用进数组里面
 		finalizedCalls.push(async () => {
+			// 如果整个loop被中止了，创建错误的AgentToolResult返回
 			if (signal?.aborted) {
 				const finalized = {
 					toolCall,
@@ -729,35 +759,46 @@ async function executeToolCallsParallel(
 				await emitToolExecutionEnd(finalized, emit);
 				return finalized;
 			}
+			// 否则，将发送tool_execution_update事件的函数传入，用于在执行过程中发送update事件，然后执行已经准备好的ToolCall
 			const executed = await executePreparedToolCall(preparation, signal, emitToolExecutionUpdate(toolCall, emit));
+			// 最终结束已经执行完的ToolCallOutcome。会调用config里面的afterToolCall这个钩子函数，可能会改变AgentToolResult的值
 			const finalized = await finalizeExecutedToolCall(
 				currentContext,
 				assistantMessage,
+				// toolCall tool args
 				preparation,
+				// toolResult
 				executed,
 				config,
 				signal,
 			);
+			// 发送tool_execution_end事件
 			await emitToolExecutionEnd(finalized, emit);
 			return finalized;
 		});
+		// 如果呗中止，打破循环
 		if (signal?.aborted) {
 			break;
 		}
 	}
 
+	// 整合成一个Promise，然后等待整个promise数组的结果，得到一个AgentToolCallOutcome的数组
 	const orderedFinalizedCalls = await Promise.all(
+		// 将数组里面所有是函数类型的元素都调用一遍，如果不是函数，用Promise包装起来
 		finalizedCalls.map((entry) => (typeof entry === "function" ? entry() : Promise.resolve(entry))),
 	);
 	const messages: ToolResultMessage[] = [];
+	// 遍历outcome数组，依次转换成ToolResultMessage，然后发送消息事件，添加到工具调用结果消息数组里面。
 	for (const finalized of orderedFinalizedCalls) {
 		const toolResultMessage = createToolResultMessage(finalized);
 		await emitToolResultMessage(toolResultMessage, emit);
 		messages.push(toolResultMessage);
 	}
 
+	// 返回工具调用结果
 	return {
 		messages,
+		// 判断工具调用是否终止了，需要每一个AgentToolResult的terminate都是true才返回true
 		terminate: shouldTerminateToolBatch(orderedFinalizedCalls),
 	};
 }
@@ -794,13 +835,17 @@ function shouldTerminateToolBatch(finalizedCalls: FinalizedToolCallOutcome[]): b
 }
 
 function prepareToolCallArguments(tool: AgentTool<any>, toolCall: AgentToolCall): AgentToolCall {
+	// 如果对应的AgentTool里没有prepareArguments函数的话，直接返回toolCall
 	if (!tool.prepareArguments) {
 		return toolCall;
 	}
+	// 否则调用AgentTool的prepareArguments函数，对toolCall里面的arguments做处理
 	const preparedArguments = tool.prepareArguments(toolCall.arguments);
+	// 如果处理完之后没有变化，返回原来的toolCall
 	if (preparedArguments === toolCall.arguments) {
 		return toolCall;
 	}
+	// 否则将arguments替换成处理后的对象
 	return {
 		...toolCall,
 		arguments: preparedArguments as Record<string, any>,
@@ -815,7 +860,9 @@ async function prepareToolCall(
 	signal: AbortSignal | undefined,
 	tools: readonly AgentTool<any>[] = currentContext.tools ?? [],
 ): Promise<PreparedToolCall | ImmediateToolCallOutcome> {
+	// 从AgentContext里面的tools数组中找到toolCall对应的实际的AgentTool
 	const tool = tools.find((t) => t.name === toolCall.name);
+	// 如果没找到，直接返回一个kind是immediate且包含tool没找到的错误ToolResult的一个ToolOutcome
 	if (!tool) {
 		return {
 			kind: "immediate",
@@ -825,9 +872,13 @@ async function prepareToolCall(
 	}
 
 	try {
+		// 准备toolCall的参数，即使用AgentTool的prepareArguments函数对toolCall里面的arguments做处理
 		const preparedToolCall = prepareToolCallArguments(tool, toolCall);
+		// 校验转换后的arguments是否合法
 		const validatedArgs = validateToolArguments(tool, preparedToolCall);
+		// 如果config里面的beforeToolCall这个钩子函数存在，调用它
 		if (config.beforeToolCall) {
+			// 返回是否被block，返回undefined的话，说明被放行
 			const beforeResult = await config.beforeToolCall(
 				{
 					assistantMessage,
@@ -837,6 +888,7 @@ async function prepareToolCall(
 				},
 				signal,
 			);
+			// 如果被中止了，返回错误的toolResult
 			if (signal?.aborted) {
 				return {
 					kind: "immediate",
@@ -844,11 +896,15 @@ async function prepareToolCall(
 					isError: true,
 				};
 			}
+			// 如果被block了
 			if (beforeResult?.block) {
+				// 根据原因创建错误的toolResult
 				const result = createErrorToolResult(beforeResult.reason || "Tool execution was blocked");
+				// 如果terminate为true，将result里面的terminate也设置为true
 				if (beforeResult.terminate === true) {
 					result.terminate = true;
 				}
+				// 返回immediate类型的outcome
 				return {
 					kind: "immediate",
 					result,
@@ -856,6 +912,7 @@ async function prepareToolCall(
 				};
 			}
 		}
+		// 再次检查中止标识
 		if (signal?.aborted) {
 			return {
 				kind: "immediate",
@@ -863,6 +920,7 @@ async function prepareToolCall(
 				isError: true,
 			};
 		}
+		// 否则构建prepared类型的返回
 		return {
 			kind: "prepared",
 			toolCall,
@@ -925,21 +983,30 @@ async function executePreparedToolCall(
 	signal: AbortSignal | undefined,
 	onUpdate: ToolUpdateSink,
 ): Promise<ExecutedToolCallOutcome> {
+	// 创建一个promise数组用来接受工具执行结果的更新事件
 	const updateEvents: Promise<void>[] = [];
+	// 设置acceptingUpdates为true
 	let acceptingUpdates = true;
 
 	try {
+		// 调用实际的AgentTool工具的execute方法
 		const result = await prepared.tool.execute(
 			prepared.toolCall.id,
 			prepared.args as never,
 			signal,
+			// 传入一个函数，用于接受工具结果的更新事件
+			// 需要这个函数的原因是：可能某些tool执行的过程太长，比如bash，需要不断的返回中间过程，然后通过emit发送给外层感知
 			(partialResult) => {
 				if (!acceptingUpdates) return;
+				// 这里的onUpdate就是前面传入的emitToolExecutionUpdate函数
 				updateEvents.push(Promise.resolve(onUpdate(partialResult)));
 			},
 		);
+		// 将acceptingUpdates设置为false，因为此时整个execute方法已经执行完了，没有必要再接收更新了
 		acceptingUpdates = false;
+		// 这里是等待所有onUpdate函数执行完成
 		await Promise.all(updateEvents);
+		// 这里判断result的isError属性表示就算工具没有抛异常，也可以调用失败
 		return { result, isError: result.isError === true };
 	} catch (error) {
 		acceptingUpdates = false;
@@ -961,11 +1028,14 @@ async function finalizeExecutedToolCall(
 	config: ToolCallHooks,
 	signal: AbortSignal | undefined,
 ): Promise<FinalizedToolCallOutcome> {
+	// 获取工具执行的结果和isError属性
 	let result = executed.result;
 	let isError = executed.isError;
 
+	// 如果配置中存在afterToolCall，调用钩子函数
 	if (config.afterToolCall) {
 		try {
+			// 可能对toolResult进行修改，返回AfterToolCallResult类型的对象
 			const afterResult = await config.afterToolCall(
 				{
 					assistantMessage,
@@ -977,8 +1047,12 @@ async function finalizeExecutedToolCall(
 				},
 				signal,
 			);
+			// 如果存在的话，使用里面的内容来替换result的内容
 			if (afterResult) {
 				// Structured content not replaced along with the content may no longer match it.
+				// 特殊处理structuredContent字段，如果afterResult有的话，优先使用
+				// 如果afterResult没有但有content，那么需要删除掉result里面的structuredContent
+				// 这句话的主要业务逻辑是：structuredContent和content要配套使用，如果只提供了content没有提供structuredContent，那么原本的structuredContent需要被删除掉
 				const structuredContent =
 					afterResult.structuredContent ?? (afterResult.content ? undefined : result.structuredContent);
 				result = {

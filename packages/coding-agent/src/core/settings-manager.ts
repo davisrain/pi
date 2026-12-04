@@ -335,9 +335,12 @@ export class FileSettingsStorage implements SettingsStorage {
 			// Only create directory and lock if file exists or we need to write
 			const fileExists = existsSync(path);
 			if (fileExists) {
+				// 这里对文件加锁，并且返回释放函数，在finally做释放
 				release = this.acquireLockSyncWithRetry(path);
 			}
+			// 读取文件内容
 			const current = fileExists ? readFileSync(path, "utf-8") : undefined;
+			// 执行回调函数，如果返回了内容，那么就将next的内容写入文件中
 			const next = fn(current);
 			if (next !== undefined) {
 				// Only create directory when we actually need to write
@@ -419,6 +422,7 @@ export class SettingsManager {
 	): SettingsManager {
 		const resolvedCwd = resolvePath(cwd);
 		const resolvedAgentDir = resolvePath(agentDir);
+		// 创建一个文件配置的存储器，用于加载配置文件
 		const storage = new FileSettingsStorage(resolvedCwd, resolvedAgentDir);
 		return SettingsManager.fromStorageWithPaths(storage, options, {
 			global: join(resolvedAgentDir, "settings.json"),
@@ -438,7 +442,9 @@ export class SettingsManager {
 		settingsPaths: SettingsPaths = {},
 	): SettingsManager {
 		const projectTrusted = options.projectTrusted ?? true;
+		// 尝试去agentDir加载通用的配置文件settings.json
 		const globalLoad = SettingsManager.tryLoadFromStorage(storage, "global");
+		// 尝试去cwd加载项目的配置文件settings.json
 		const projectLoad = SettingsManager.tryLoadFromStorage(storage, "project", projectTrusted);
 		const initialErrors: SettingsError[] = [];
 		if (globalLoad.error) {
@@ -448,6 +454,7 @@ export class SettingsManager {
 			initialErrors.push(toSettingsError("project", projectLoad.error, settingsPaths.project));
 		}
 
+		// 将加载到的Settings对象，storage对象，errors等信息封装成SettingsManager返回
 		return new SettingsManager(
 			storage,
 			globalLoad.settings,
@@ -482,7 +489,9 @@ export class SettingsManager {
 		if (!content) {
 			return {};
 		}
+		// 将加载到的内容解析为json对象
 		const settings = JSON.parse(stripBom(content));
+		// 将老配置格式迁移为新配置的格式
 		return SettingsManager.migrateSettings(settings);
 	}
 

@@ -369,9 +369,13 @@ export class DefaultResourceLoader implements ResourceLoader {
 		this.cwd = resolvePath(options.cwd);
 		this.agentDir = resolvePath(options.agentDir);
 		this.settingsManager = options.settingsManager ?? SettingsManager.create(this.cwd, this.agentDir);
+		// 创建事件总线
 		this.eventBus = options.eventBus ?? createEventBus();
+		// 获取扩展工厂
 		const factories = options.extensionFactories ?? [];
+		// 从参数的扩展工厂里面过滤掉不是内置的扩展
 		this.extensionFactories = factories.filter((input) => !isBuiltinExtension(input));
+		// 将内置的扩展工厂维护成map
 		this.builtinExtensions = new Map(factories.filter(isBuiltinExtension).map((input) => [input.name, input]));
 		this.packageManager = new DefaultPackageManager({
 			cwd: this.cwd,
@@ -379,17 +383,21 @@ export class DefaultResourceLoader implements ResourceLoader {
 			settingsManager: this.settingsManager,
 			builtinExtensions: [...this.builtinExtensions.keys()],
 		});
+		// 从options里面获取额外的extension、skill、promptTemplate、theme路径
 		this.additionalExtensionPaths = options.additionalExtensionPaths ?? [];
 		this.additionalSkillPaths = options.additionalSkillPaths ?? [];
 		this.additionalPromptTemplatePaths = options.additionalPromptTemplatePaths ?? [];
 		this.additionalThemePaths = options.additionalThemePaths ?? [];
+		// 从options里面获取是否没有extension、skill、promptTemplate、theme、contextFiles等内容
 		this.noExtensions = options.noExtensions ?? false;
 		this.noSkills = options.noSkills ?? false;
 		this.noPromptTemplates = options.noPromptTemplates ?? false;
 		this.noThemes = options.noThemes ?? false;
 		this.noContextFiles = options.noContextFiles ?? false;
+		// 从options里面获取systemPrompt和appendSystemPrompt
 		this.systemPromptSource = options.systemPrompt;
 		this.appendSystemPromptSource = options.appendSystemPrompt;
+		// 下面是对应属性的重写函数，用于重写覆盖现有的属性
 		this.extensionsOverride = options.extensionsOverride;
 		this.skillsOverride = options.skillsOverride;
 		this.promptsOverride = options.promptsOverride;
@@ -398,6 +406,8 @@ export class DefaultResourceLoader implements ResourceLoader {
 		this.systemPromptOverride = options.systemPromptOverride;
 		this.appendSystemPromptOverride = options.appendSystemPromptOverride;
 
+		// 创建各个属性对应的存储字段并初始化为空
+		// 初始化的时候创建了一个ExtensionRuntime，里面所有属性方法都是未实现的版本
 		this.extensionsResult = { extensions: [], errors: [], runtime: createExtensionRuntime() };
 		this.skills = [];
 		this.skillDiagnostics = [];
@@ -415,6 +425,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 		this.resourceMetadataByPath = new Map();
 		this.lastPromptPaths = [];
 		this.lastThemePaths = [];
+		// 将loaded设置为false
 		this.loaded = false;
 	}
 
@@ -497,32 +508,44 @@ export class DefaultResourceLoader implements ResourceLoader {
 	async loadProjectTrustExtensions(): Promise<LoadExtensionsResult> {
 		// Force untrusted project settings for the bootstrap pass. This keeps project-local
 		// extensions/packages out while still loading user/global and temporary CLI extensions.
+		// 先将项目信任标识设置为false，这样只加载用户或者全局的扩展
 		this.settingsManager.setProjectTrusted(false);
+		// 此时只会加载到全局的配置
 		await this.settingsManager.reload();
+		// 加载当前的扩展集合
 		return this.loadCurrentExtensionSet({ includeInlineFactories: true });
 	}
 
 	async reload(options?: ResourceLoaderReloadOptions): Promise<void> {
+		// 记录一下extensions这个namespace的耗时
 		resetTimings("extensions");
 
+		// 如果已经loaded，清除extension的缓存，重新再加载一遍
 		if (this.loaded) {
 			clearExtensionCache();
 		}
 
 		let preTrustExtensions: LoadExtensionsResult | undefined;
+		// 可选的项目信任检查，先决定哪些项目资源能加载
 		if (options?.resolveProjectTrust) {
+			// 加载可参与信任判断的扩展 todo 这块分支逻辑稍后再看
 			preTrustExtensions = await this.loadProjectTrustExtensions();
+			// 调用外部传入的信任判断函数
 			const projectTrusted = await options.resolveProjectTrust({ extensionsResult: preTrustExtensions });
+			// 将结果更新回settingsManager中
 			this.settingsManager.setProjectTrusted(projectTrusted);
 		}
 
 		// reload() preserves SettingsManager.projectTrusted and reloads settings for that trust state.
+		// 这里reload是为了使用最新的projectTrusted状态
 		await this.settingsManager.reload();
+		// 收集路径，这里只回答资源在哪里
 		const resolvedPaths = await this.packageManager.resolve();
 		const cliExtensionPaths = await this.packageManager.resolveExtensionSources(this.additionalExtensionPaths, {
 			temporary: true,
 		});
 		// Kept on the instance so post-reload passes (extendResources) can still resolve package metadata.
+		// 路径-来源信息的索引
 		this.resourceMetadataByPath = new Map();
 		const metadataByPath = this.resourceMetadataByPath;
 
