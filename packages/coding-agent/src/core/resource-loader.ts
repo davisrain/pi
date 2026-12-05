@@ -68,14 +68,20 @@ function collectExtensionPackageWarnings(
 	metadataByPath: Map<string, PathMetadata>,
 ): Array<{ path: string; warning: string }> {
 	const warnings: Array<{ path: string; warning: string }> = [];
+	// 获取extension路径对应的metadata里面的packageRoot，只有是用package导入的且是目录的情况才会有这个属性
+	// 并且对packageRoot去重
 	const packageRoots = new Set(
 		extensionPaths
 			.map((extensionPath) => metadataByPath.get(extensionPath)?.packageRoot)
 			.filter((packageRoot): packageRoot is string => packageRoot !== undefined),
 	);
+	// 遍历packageRoot
 	for (const packageRoot of packageRoots) {
+		// 获取对应的package.json
 		const packageJsonPath = join(packageRoot, "package.json");
+		// 如果不存在，直接跳过了
 		if (!existsSync(packageJsonPath)) continue;
+		// 获取package.json里面的dependencies属性，没有也跳过了
 		const manifest = JSON.parse(stripBom(readFileSync(packageJsonPath, "utf-8"))) as { dependencies?: unknown };
 		if (
 			typeof manifest.dependencies !== "object" ||
@@ -84,10 +90,12 @@ function collectExtensionPackageWarnings(
 		) {
 			continue;
 		}
+		// 如果dependencies里面依赖了pi提供了的包
 		const hostDependencies = Object.keys(manifest.dependencies)
 			.filter((name) => HOST_PROVIDED_EXTENSION_PACKAGES.has(name))
 			.sort();
 		if (hostDependencies.length === 0) continue;
+		// 添加告警
 		warnings.push({
 			path: packageJsonPath,
 			warning: `Host-provided extension packages must be declared in peerDependencies with a "*" range, not dependencies: ${hostDependencies.join(", ")}. Installed copies can bypass the extension loader and create duplicate runtime modules.`,
@@ -539,8 +547,10 @@ export class DefaultResourceLoader implements ResourceLoader {
 		// reload() preserves SettingsManager.projectTrusted and reloads settings for that trust state.
 		// 这里reload是为了使用最新的projectTrusted状态
 		await this.settingsManager.reload();
-		// 收集路径，这里只回答资源在哪里
+		// 收集路径，这里只回答资源在哪里。最终会返回一个整合了extensions skills prompts themes所涉及到的所有文件的集合，并且包含各自的启用状态
 		const resolvedPaths = await this.packageManager.resolve();
+		// 收集那些从cli参数传递进来的extensions路径，比如pi -e ./my-extension.ts|npm:my-kit|builtin:mcp
+		// 这些extensions的scope都是temporary
 		const cliExtensionPaths = await this.packageManager.resolveExtensionSources(this.additionalExtensionPaths, {
 			temporary: true,
 		});
@@ -554,6 +564,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 		this.extensionThemeSourceInfos = new Map();
 
 		// Helper to extract enabled paths and store metadata
+		// 创建一个获取启用资源的方法，并且将资源对应的matadata存入到metadataByPath这个map中
 		const getEnabledResources = (resources: ResolvedResource[]): ResolvedResource[] => {
 			for (const r of resources) {
 				if (!metadataByPath.has(r.path)) {
@@ -563,16 +574,20 @@ export class DefaultResourceLoader implements ResourceLoader {
 			return resources.filter((r) => r.enabled);
 		};
 
+		// 创建一个获取启用资源的路径的方法
 		const getEnabledPaths = (resources: ResolvedResource[]): string[] =>
 			getEnabledResources(resources).map((r) => r.path);
+		// 获取启用的extensions skills prompts themes等资源的路径或者资源
 		const enabledExtensions = getEnabledPaths(resolvedPaths.extensions);
 		const enabledSkillResources = getEnabledResources(resolvedPaths.skills);
 		const enabledPrompts = getEnabledPaths(resolvedPaths.prompts);
 		const enabledThemes = getEnabledPaths(resolvedPaths.themes);
 
+		// 对于skills从资源映射到路径，需要单独做处理
 		const enabledSkills = enabledSkillResources.map((resource) => this.mapSkillPath(resource, metadataByPath));
 
 		// Add CLI paths metadata
+		// 添加cli进来资源的extensions和skills的metadata索引
 		for (const r of cliExtensionPaths.extensions) {
 			if (!metadataByPath.has(r.path)) {
 				metadataByPath.set(r.path, { source: "cli", scope: "temporary", origin: "top-level" });
@@ -584,16 +599,21 @@ export class DefaultResourceLoader implements ResourceLoader {
 			}
 		}
 
+		// 从cli的传入的资源里面获取启用的路径
 		const cliEnabledExtensions = getEnabledPaths(cliExtensionPaths.extensions);
 		const cliEnabledSkills = getEnabledPaths(cliExtensionPaths.skills);
 		const cliEnabledPrompts = getEnabledPaths(cliExtensionPaths.prompts);
 		const cliEnabledThemes = getEnabledPaths(cliExtensionPaths.themes);
 
+		// 将cli传入的和settings.json配置的extensions合并起来
+		// 这里第一个参数传入的优先级更高，因此cli的优先级高于settings
 		const extensionPaths = this.noExtensions
 			? cliEnabledExtensions
 			: this.mergePaths(cliEnabledExtensions, enabledExtensions);
 
+		// 用于检查扩展所属包的依赖声明，提醒包作者不要重复安装pi已经提供的运行时依赖
 		const packageWarnings = collectExtensionPackageWarnings(extensionPaths, metadataByPath);
+		//
 		const extensionsResult = await this.loadFinalExtensionSet(extensionPaths, preTrustExtensions);
 		mergeExtensionWarnings(extensionsResult, packageWarnings);
 		for (const p of this.additionalExtensionPaths) {
@@ -813,10 +833,13 @@ export class DefaultResourceLoader implements ResourceLoader {
 	}
 
 	private mapSkillPath(resource: ResolvedResource, metadataByPath: Map<string, PathMetadata>): string {
+		// 对于不是自动发现和不是从package里面获取的skill，直接返回路径即可
 		if (resource.metadata.source !== "auto" && resource.metadata.origin !== "package") {
 			return resource.path;
 		}
 		try {
+			// 如果是auto或者package的来源，已经是文件了，直接返回
+			// todo 但实际skill的发现机制现在几乎只会返回md文件吧，并不会返回目录
 			const stats = statSync(resource.path);
 			if (!stats.isDirectory()) {
 				return resource.path;
@@ -824,7 +847,9 @@ export class DefaultResourceLoader implements ResourceLoader {
 		} catch {
 			return resource.path;
 		}
+		// 当还是目录的时候，查找目录下的SKILL.md
 		const skillFile = join(resource.path, "SKILL.md");
+		// 找到了就返回，没找到兜底返回path
 		if (existsSync(skillFile)) {
 			if (!metadataByPath.has(skillFile)) {
 				metadataByPath.set(skillFile, resource.metadata);
@@ -1036,9 +1061,14 @@ export class DefaultResourceLoader implements ResourceLoader {
 		const merged: string[] = [];
 		const seen = new Set<string>();
 
+		// 遍历从settings.json解析和命令行解析的路径
 		for (const p of [...primary, ...additional]) {
+			// 去掉首尾空白，以cwd为基准转换成绝对路径
+			// 对于builtin:开头和<开头的保持原状
 			const resolved = this.resolveResourcePath(p);
+			// 映射为真实路径
 			const canonicalPath = canonicalizePath(resolved);
+			// 进行合并去重，先出现的优先级更高
 			if (seen.has(canonicalPath)) continue;
 			seen.add(canonicalPath);
 			merged.push(resolved);

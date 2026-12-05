@@ -66,8 +66,11 @@ function getNpmVersionRange(version: string | undefined): string | undefined {
 }
 
 export interface PathMetadata {
+	// auto、local、builtin、other:xxx
 	source: string;
+	// project user temporary
 	scope: SourceScope;
+	// package top-level
 	origin: "package" | "top-level";
 	baseDir?: string;
 	packageRoot?: string;
@@ -292,9 +295,12 @@ function hasGlobPattern(s: string): boolean {
 
 /** Glob entries discover visible paths; exact entries can target dot paths or symlinked trees. */
 function expandPackageGlob(pattern: string, root: string): string[] {
+	// globSync会展开通配符
 	return globSync(pattern, { cwd: root })
+		// 使用相对路径
 		.map((match) => resolve(root, match))
 		.filter((path) =>
+			// 这里是排除隐藏路径，即以.开头的文件或路径
 			relative(root, path)
 				.split(sep)
 				.every((segment) => segment === ".." || !segment.startsWith(".")),
@@ -353,6 +359,7 @@ function collectFiles(
 			const ignorePath = isDir ? `${relPath}/` : relPath;
 			if (ig.ignores(ignorePath)) continue;
 
+			// 遍历收集所有子目录下的对应文件
 			if (isDir) {
 				files.push(...collectFiles(fullPath, filePattern, skipNodeModules, ig, root));
 			} else if (isFile && filePattern.test(entry.name)) {
@@ -382,8 +389,10 @@ function collectSkillEntries(
 	addIgnoreRules(ig, dir, root);
 
 	try {
+		// 读取一个目录下的所有内容
 		const dirEntries = readdirSync(dir, { withFileTypes: true });
 
+		// 如果发现了SKILL.md文件，直接返回
 		for (const entry of dirEntries) {
 			if (entry.name !== "SKILL.md") {
 				continue;
@@ -406,6 +415,7 @@ function collectSkillEntries(
 			}
 		}
 
+		// 否则重新遍历目录下的文件
 		for (const entry of dirEntries) {
 			if (entry.name.startsWith(".")) continue;
 			if (entry.name === "node_modules") continue;
@@ -425,6 +435,8 @@ function collectSkillEntries(
 			}
 
 			const relPath = toPosixPath(relative(root, fullPath));
+			// 如果pi模式是根目录下的md文件，也加入结果
+			// agents模式不是跟目录下的md文件，也加入结果
 			const shouldIncludeMarkdownFile =
 				isFile &&
 				entry.name.endsWith(".md") &&
@@ -438,6 +450,7 @@ function collectSkillEntries(
 			if (!isDir) continue;
 			if (ig.ignores(`${relPath}/`)) continue;
 
+			// 如果是目录，递归收集
 			entries.push(...collectSkillEntries(fullPath, mode, ig, root));
 		}
 	} catch {
@@ -595,6 +608,7 @@ function collectAutoExtensionEntries(dir: string): string[] {
 	if (!existsSync(dir)) return entries;
 
 	// First check if this directory itself has explicit extension entries (package.json or index)
+	// 优先检查目录是否存在入口，如果有的话，就直接使用。比如package.json 或者 index.ts/js
 	const rootEntries = resolveExtensionEntries(dir);
 	if (rootEntries) {
 		return rootEntries;
@@ -628,9 +642,11 @@ function collectAutoExtensionEntries(dir: string): string[] {
 			const ignorePath = isDir ? `${relPath}/` : relPath;
 			if (ig.ignores(ignorePath)) continue;
 
+			// 查找目录下的js和ts文件
 			if (isFile && (entry.name.endsWith(".ts") || entry.name.endsWith(".js"))) {
 				entries.push(fullPath);
 			} else if (isDir) {
+				// 查找子目录下的package.json 或者 index.ts/js
 				const resolvedEntries = resolveExtensionEntries(fullPath);
 				if (resolvedEntries) {
 					entries.push(...resolvedEntries);
@@ -649,12 +665,19 @@ function collectAutoExtensionEntries(dir: string): string[] {
  * Extensions use smart discovery (index.ts in subdirs), others use recursive collection.
  */
 function collectResourceFiles(dir: string, resourceType: ResourceType): string[] {
+	// 如果资源类型是skills的话，在目录里面去找SKILL.md文件
+	// 根据不同的模型，决定目录下的md文件是否收集，如果是pi模式，只收集根目录下的md文件
+	// 如果是mode模型，只收集非根目录下的md文件
+	// 但两个模式都是只要遇到了SKILL.md就返回
 	if (resourceType === "skills") {
 		return collectSkillEntries(dir, "pi");
 	}
+	// 如果资源类型是extensions的话，在目录里面去找ts文件
+	// 这里只查找传入的目录下的入口文件，或者目录下的ts/js以及子目录下的入口文件
 	if (resourceType === "extensions") {
 		return collectAutoExtensionEntries(dir);
 	}
+	// 对于prompts和themes，会递归收集所有子目录下的md文件和json文件
 	return collectFiles(dir, FILE_PATTERNS[resourceType]);
 }
 
@@ -692,21 +715,31 @@ function normalizeExactPattern(pattern: string): string {
 }
 
 function matchesAnyExactPattern(filePath: string, patterns: string[], baseDir: string): boolean {
+	// 如果patterns为空，直接返回false，表示没匹配上
 	if (patterns.length === 0) return false;
+	// 获取filePath相对于baseDir的相对路径
 	const rel = toPosixPath(relative(baseDir, filePath));
+	// 获取对应的名称
 	const name = basename(filePath);
+	// 获取filePath的posix格式路径
 	const filePathPosix = toPosixPath(filePath);
+	// 判断是否是skill.md文件
 	const isSkillFile = name === "SKILL.md";
+	// 如果是skill文件，获取父目录
 	const parentDir = isSkillFile ? dirname(filePath) : undefined;
+	// 获取父的相对目录
 	const parentRel = isSkillFile ? toPosixPath(relative(baseDir, parentDir!)) : undefined;
 	const parentDirPosix = isSkillFile ? toPosixPath(parentDir!) : undefined;
 
 	return patterns.some((pattern) => {
+		// 判断路径是否有对上
 		const normalized = normalizeExactPattern(pattern);
 		if (normalized === rel || normalized === filePathPosix) {
 			return true;
 		}
+		// 路径没对上，如果不是skill文件，直接返回false
 		if (!isSkillFile) return false;
+		// 如果是skill文件的话，比较父目录是否有对上
 		return normalized === parentRel || normalized === parentDirPosix;
 	});
 }
@@ -716,6 +749,7 @@ function getOverridePatterns(entries: string[]): string[] {
 }
 
 function isEnabledByOverrides(filePath: string, patterns: string[], baseDir: string): boolean {
+	// 只使用+ - !开头的作为pattern，和package的解析逻辑是一致的
 	const overrides = getOverridePatterns(patterns);
 	const excludes = overrides.filter((pattern) => pattern.startsWith("!")).map((pattern) => pattern.slice(1));
 	const forceIncludes = overrides.filter((pattern) => pattern.startsWith("+")).map((pattern) => pattern.slice(1));
@@ -748,6 +782,7 @@ function applyPatterns(allPaths: string[], patterns: string[], baseDir: string):
 	const forceIncludes: string[] = [];
 	const forceExcludes: string[] = [];
 
+	// 将所有patterns分类，分为forceIncludes、forceExcludes、excludes，其他的为includes
 	for (const p of patterns) {
 		if (p.startsWith("+")) {
 			forceIncludes.push(p.slice(1));
@@ -947,16 +982,23 @@ export class DefaultPackageManager implements PackageManager {
 		// 对packages去重，相同的package，project的优先级高于global的，
 		// 如果project的autoload为false的话，那么认为它和global的是不一样的，且要放在global的前面
 		const packageSources = this.dedupePackages(allPackages);
-		// 解析packagesSources
+		// 解析packagesSources，将packages路径指向的extensions skills prompts themes的文件路径都解析出来并添加到accumulator里面了，并且启用状态也已经获取
 		await this.resolvePackageSources(packageSources, accumulator, onMissing);
 
 		const globalBaseDir = this.agentDir;
 		const projectBaseDir = join(this.cwd, CONFIG_DIR_NAME);
 
+		// 下面的逻辑是直接获取user和project配置文件中直接配置的extensions skills prompts themes，
+		// 但由于累加器的addResource逻辑不会覆盖存在的key，因此相同路径的文件，top-level的配置优先级是低于package的
 		for (const resourceType of RESOURCE_TYPES) {
+			// 获取对应资源类型的map
 			const target = this.getTargetMap(accumulator, resourceType);
+			// 并且获取到user和project范围下的对应资源类型的配置
 			const globalEntries = (globalSettings[resourceType] ?? []) as string[];
 			const projectEntries = (projectSettings[resourceType] ?? []) as string[];
+			// 先解析project范围的资源
+			// 对于settings.json配置的top-level级别的配置，里面的通配符只用作匹配已有候选文件，不像package里面那样也用作发现候选文件
+			// 而且top-level里面的匹配pattern会包含不是 + - !格式开头的pattern
 			this.resolveLocalEntries(
 				projectEntries,
 				resourceType,
@@ -968,6 +1010,7 @@ export class DefaultPackageManager implements PackageManager {
 				},
 				projectBaseDir,
 			);
+			// 再解析user范围的资源
 			this.resolveLocalEntries(
 				globalEntries,
 				resourceType,
@@ -981,17 +1024,27 @@ export class DefaultPackageManager implements PackageManager {
 			);
 		}
 
+		// 添加自动发现的资源，即约定目录下的各种资源，
+		// 主要是cwd/.pi/extensions|skills|prompts|themes
+		// 还有cwd/.agent/skills
+		// ~/.pi/extensions|skills|prompts|themes
+		// ~/.agent/skills等目录下的资源
+		// 并且这些资源也受配置文件对应的启用规则影响
 		this.addAutoDiscoveredResources(accumulator, globalSettings, projectSettings, globalBaseDir, projectBaseDir);
 
 		// Built-in extensions are enabled unless the user `extensions` setting excludes them, for example
 		// with `-builtin:mcp`. A matching `+`, `-`, or `!` entry in the project setting overrides that.
+		// 获取内置的扩展，内置的扩展一般都是启用的，除非用户级别的扩展配置将其排除了
 		for (const name of this.builtinExtensions) {
+			// 构建builtin:开头的路径
 			const path = `${BUILTIN_PATH_PREFIX}${name}`;
+			// 查看项目配置里面有没有启用
 			const projectEnabled = applyAutoloadDisabledPatterns(
 				[path],
 				getOverridePatterns(projectSettings.extensions ?? []),
 				projectBaseDir,
 			).get(path);
+			// 添加进累加器，如果项目配置里面配置了，就直接使用项目配置里的，否则使用user配置来判断
 			this.addResource(
 				accumulator.extensions,
 				path,
@@ -1000,6 +1053,7 @@ export class DefaultPackageManager implements PackageManager {
 			);
 		}
 
+		// 最后将累加器里面收集到的文件都转换成ResolvedPath类型输出
 		return this.toResolvedPaths(accumulator);
 	}
 
@@ -1007,16 +1061,21 @@ export class DefaultPackageManager implements PackageManager {
 		sources: string[],
 		options?: { local?: boolean; temporary?: boolean },
 	): Promise<ResolvedPaths> {
+		// 创建一个新的累加器
 		const accumulator = this.createAccumulator();
+		// 根据入参确定范围，resourceLoader里面都是传temporary进来
 		const scope: SourceScope = options?.temporary ? "temporary" : options?.local ? "project" : "user";
 		// `-e builtin:<name>` loads a built-in extension; the resource loader reports unknown names.
+		// 如果里面有builtin:开头的source，直接添加到累加器中
 		for (const source of sources.filter((source) => source.startsWith(BUILTIN_PATH_PREFIX))) {
 			this.addResource(accumulator.extensions, source, { source: "builtin", scope, origin: "top-level" }, true);
 		}
+		// 其余的sources调用resolvePackageSources来解析，当作package来解析
 		const packageSources = sources
 			.filter((source) => !source.startsWith(BUILTIN_PATH_PREFIX))
 			.map((source) => ({ pkg: source as PackageSource, scope }));
 		await this.resolvePackageSources(packageSources, accumulator);
+		// 然后转换成对饮过的ResolvedPaths返回
 		return this.toResolvedPaths(accumulator);
 	}
 
@@ -1821,18 +1880,24 @@ export class DefaultPackageManager implements PackageManager {
 	): Array<{ pkg: PackageSource; scope: SourceScope }> {
 		const result: Array<{ pkg: PackageSource; scope: SourceScope }> = [];
 		const seen = new Map<string, number>();
+		// 遍历包配置
 		for (const entry of packages) {
+			// 根据source和scope构建一个identity
 			const identity = this.getPackageIdentity(this.getPackageSourceString(entry.pkg), entry.scope);
 			const index = seen.get(identity);
+			// 如果第一次遇见，放入结果数组，并记录在结果数组的下标
 			if (index === undefined) {
 				seen.set(identity, result.length);
 				result.push(entry);
 				continue;
 			}
+			// 如果再次遇见
 			const existing = result[index];
+			// 如果存在的是project范围，当前是user范围且，project范围的autoload是false的话，把user范围的也加入进去，因为这个project是用来筛选user的
 			if (existing?.scope === "project" && entry.scope === "user") {
 				if (typeof existing.pkg === "object" && existing.pkg.autoload === false) result.push(entry);
 			} else if (entry.scope === "project") {
+				// 否则如果当前是project范围的，优先级更高，覆盖已经存在的
 				result[index] = entry;
 			}
 		}
@@ -2301,12 +2366,13 @@ export class DefaultPackageManager implements PackageManager {
 				const patterns = filter[resourceType];
 				const target = this.getTargetMap(accumulator, resourceType);
 				// 三个分支是三种处理模式，局部调整、完整筛选、使用默认
-				// 局部调整，不是从全部资源里面筛选，只处理规则命中的文件。而且是用project的配置来启用和禁用user的文件
+				// 局部调整，是以获取到的文件为基础，使用pattern进行启用的判断，如果没有匹配上pattern，不做处理。而且是用project的配置来启用和禁用user的文件
+				// 因为project都是在user的前面，因此那些没有写入状态的文件，user配置还会写入的，这样就达成了通过project覆盖user的匹配行为了。
 				if (filter.autoload === false) {
 					this.applyPackageDeltaFilter(packageRoot, patterns ?? [], resourceType, target, metadata);
 				} else if (patterns !== undefined) {
-					// 完整筛选，对应的文件要完整符合pattern里面的格式，如果patterns数组为空，那么一个都不会启用。
-					// 这个分支没命中pattern，等于禁用，而上一步没命中pattern就不做处理
+					// 完整筛选，对应的文件要完整符合pattern里面的格式，如果patterns数组为空，获取到的文件全部禁用。
+					// 文件没命中pattern，等于禁用，而上一步没命中pattern就不做处理
 					this.applyPackageFilter(packageRoot, patterns, resourceType, target, metadata);
 				} else {
 					// 当patterns为undefined的时候，说明使用默认加载的文件，不做任何过滤
@@ -2322,7 +2388,7 @@ export class DefaultPackageManager implements PackageManager {
 		if (manifest) {
 			for (const resourceType of RESOURCE_TYPES) {
 				const entries = manifest[resourceType as keyof PiManifest];
-				// 按声明进行收集
+				// 按package.json里面声明的路径进行收集
 				this.addManifestEntries(
 					entries,
 					packageRoot,
@@ -2335,13 +2401,14 @@ export class DefaultPackageManager implements PackageManager {
 		}
 
 		// 如果没有pi声明
+		// 这里声明一个属性来表示package中是否存在对应的资源目录
 		let hasAnyDir = false;
 		for (const resourceType of RESOURCE_TYPES) {
 			// 扫描路径下的extensions/ skills/ prompts/ themes/目录
 			const dir = join(packageRoot, resourceType);
 			if (existsSync(dir)) {
 				// Collect all files from the directory (all enabled by default)
-				// 收集资源文件
+				// 收集资源文件，这里对比package.json里面的不同就是，这里没有声明要加载的内容，直接全部扫描并且也不会有pattern过滤逻辑
 				const files = collectResourceFiles(dir, resourceType);
 				for (const f of files) {
 					// 添加到累加器对应的类型中
@@ -2418,7 +2485,8 @@ export class DefaultPackageManager implements PackageManager {
 
 		// 从package.json里面以及目录里面找对应resourceType的文件
 		const { allFiles } = this.collectManifestFiles(packageRoot, resourceType);
-		// 根据patterns匹配每个文件的启用或禁用
+		// 根据package配置里面声明的filter来判断文件是启用还是禁用。
+		// 这里用的settings.json中package属性的配置。
 		const enabledByUser = applyAutoloadDisabledPatterns(allFiles, userPatterns, packageRoot);
 		// 存入到累加器对应的map中
 		for (const [filePath, enabled] of enabledByUser) {
@@ -2435,20 +2503,28 @@ export class DefaultPackageManager implements PackageManager {
 		packageRoot: string,
 		resourceType: ResourceType,
 	): { allFiles: string[]; enabledByManifest: Set<string> } {
+		// 加载package.json里面pi属性
 		const manifest = readPiManifest(join(packageRoot, "package.json"));
+		// 找到对应的资源类型
 		const entries = manifest?.[resourceType as keyof PiManifest];
 		if (entries && entries.length > 0) {
+			// 找到package.json里面指定的所有文件
 			const allFiles = this.collectFilesFromManifestEntries(entries, packageRoot, resourceType);
+			// 找到package.json里面声明的所有pattern
 			const manifestPatterns = entries.filter(isOverridePattern);
+			// 使用pattern过滤找到的文件
 			const enabledByManifest =
 				manifestPatterns.length > 0 ? applyPatterns(allFiles, manifestPatterns, packageRoot) : new Set(allFiles);
+			// 返回结果
 			return { allFiles: Array.from(enabledByManifest), enabledByManifest };
 		}
 
+		// 否则去目录下的资源目录查找
 		const conventionDir = join(packageRoot, resourceType);
 		if (!existsSync(conventionDir)) {
 			return { allFiles: [], enabledByManifest: new Set() };
 		}
+		// 收集目录下的所有文件后返回
 		const allFiles = collectResourceFiles(conventionDir, resourceType);
 		return { allFiles, enabledByManifest: new Set(allFiles) };
 	}
@@ -2460,12 +2536,17 @@ export class DefaultPackageManager implements PackageManager {
 		target: Map<string, { metadata: PathMetadata; enabled: boolean }>,
 		metadata: PathMetadata,
 	): void {
+		// 如果不存在的话，直接返回
 		if (!entries) return;
 
+		// 根据manifest里面声明的配置去查找文件
 		const allFiles = this.collectFilesFromManifestEntries(entries, root, resourceType);
+		// 从manifest声明里面找出是匹配条件的内容，这里只有 + - !属于，
 		const patterns = entries.filter(isOverridePattern);
+		// 然后对找出的这些文件应用这些声明的patterns
 		const enabledPaths = applyPatterns(allFiles, patterns, root);
 
+		// 最后将保留的path放入累加器，此时被过滤的所有path都不会出现在累加器中，而package声明的filter仅仅是将enabled设置为false，但本身还会添加进累加器
 		for (const f of allFiles) {
 			if (enabledPaths.has(f)) {
 				this.addResource(target, f, metadata, true);
@@ -2474,14 +2555,18 @@ export class DefaultPackageManager implements PackageManager {
 	}
 
 	private collectFilesFromManifestEntries(entries: string[], root: string, resourceType: ResourceType): string[] {
+		// 找到那些不是pattern的路径配置
 		const sourceEntries = entries.filter((entry) => !isOverridePattern(entry));
 		const resolved = sourceEntries.flatMap((entry) => {
+			// 如果不含* ?这种通配符的话，直接解析，使用root拼接entry返回
 			if (!hasGlobPattern(entry)) {
 				return [resolve(root, entry)];
 			}
 
+			// 否则展开通配符
 			return expandPackageGlob(entry, root);
 		});
+		// 从路径中收集文件，如果是文件，直接放入，如果是目录，继续向下找文件，只向下找一层
 		return this.collectFilesFromPaths(resolved, resourceType);
 	}
 
@@ -2492,17 +2577,24 @@ export class DefaultPackageManager implements PackageManager {
 		metadata: PathMetadata,
 		baseDir: string,
 	): void {
+		// 如果配置的元素为空，直接返回
 		if (entries.length === 0) return;
 
 		// Collect all files from plain entries (non-pattern entries)
+		// 将配置元素区分为pattern和plain
+		// 这里筛选pattern的时候将通配符也筛选进去了，也就是在setting.json的top-level配置里，通配符会直接用作过滤条件，并不会作为查询条件去收集对应文件，这和package里面的行为完全不一致
 		const { plain, patterns } = splitPatterns(entries);
+		// 结合baseDir解析出实际的路径
 		const resolvedPlain = plain.map((p) => this.resolvePathFromBase(p, baseDir));
+		// 获取路径下的对应资源的文件
 		const allFiles = this.collectFilesFromPaths(resolvedPlain, resourceType);
 
 		// Determine which files are enabled based on patterns
+		// 然后使用pattern进行匹配，得到最终启用的文件
 		const enabledPaths = applyPatterns(allFiles, patterns, baseDir);
 
 		// Add all files with their enabled state
+		// 将文件添加进累加器中，并维护启用停用状态
 		for (const f of allFiles) {
 			this.addResource(target, f, metadata, enabledPaths.has(f));
 		}
@@ -2515,6 +2607,7 @@ export class DefaultPackageManager implements PackageManager {
 		globalBaseDir: string,
 		projectBaseDir: string,
 	): void {
+		// 这个方法就是尝试从约定的目录里面加载对应的资源，而这些资源不用声明在配置文件中，是自动发现的
 		const userMetadata: PathMetadata = {
 			source: "auto",
 			scope: "user",
@@ -2528,6 +2621,7 @@ export class DefaultPackageManager implements PackageManager {
 			baseDir: projectBaseDir,
 		};
 
+		// 拿出配置文件中已经配置的内容
 		const userOverrides = {
 			extensions: (globalSettings.extensions ?? []) as string[],
 			skills: (globalSettings.skills ?? []) as string[],
@@ -2541,6 +2635,7 @@ export class DefaultPackageManager implements PackageManager {
 			themes: (projectSettings.themes ?? []) as string[],
 		};
 
+		// 获取到user和project每种资源约定的目录
 		const userDirs = {
 			extensions: join(globalBaseDir, "extensions"),
 			skills: join(globalBaseDir, "skills"),
@@ -2553,7 +2648,10 @@ export class DefaultPackageManager implements PackageManager {
 			prompts: join(projectBaseDir, "prompts"),
 			themes: join(projectBaseDir, "themes"),
 		};
+		// skills还单独会去~/.agents/skills目录下查找
 		const userAgentsSkillsDir = join(getHomeDir(), ".agents", "skills");
+		// 根据是否信任项目，还会去尝试去cwd以及它的父目录里面找到/.agents/skills目录
+		// 如果不信任项目的话，不会去查找项目维度的skills文件
 		const projectTrusted = this.settingsManager.isProjectTrusted();
 		const projectAgentsSkillDirs = projectTrusted
 			? collectAncestorAgentsSkillDirs(this.cwd).filter((dir) => resolve(dir) !== resolve(userAgentsSkillsDir))
@@ -2568,11 +2666,14 @@ export class DefaultPackageManager implements PackageManager {
 		) => {
 			const target = this.getTargetMap(accumulator, resourceType);
 			for (const path of paths) {
+				// 添加到累加器的时候，需要根据对应配置文件的启用禁用规则来判断
+				// 此时的pattern只生效以+ - !开头的pattern，和package里面的逻辑是对齐的，而settings.json里面的top-level匹配的时候会把包含* ?的也当作pattern来使用
 				const enabled = isEnabledByOverrides(path, overrides, baseDir);
 				this.addResource(target, path, metadata, enabled);
 			}
 		};
 
+		// 如果是信任项目的，查找项目目录下的extensions和skills
 		if (projectTrusted) {
 			// Project extensions from .pi/
 			addResources(
@@ -2594,6 +2695,7 @@ export class DefaultPackageManager implements PackageManager {
 		}
 
 		// Project skills from .agents/ (each with its own baseDir)
+		// 查找项目.agents/下面的skills
 		for (const agentsSkillsDir of projectAgentsSkillDirs) {
 			const agentsBaseDir = dirname(agentsSkillsDir); // the .agents directory
 			const agentsMetadata: PathMetadata = {
@@ -2609,6 +2711,7 @@ export class DefaultPackageManager implements PackageManager {
 			);
 		}
 
+		// 查找项目目录下的prompts和themes，这里只会收集目录下的文件，不会递归到子目录，而settings.json配置里面package或者顶层配置指定的目录会一致递归查找
 		if (projectTrusted) {
 			addResources(
 				"prompts",
@@ -2627,6 +2730,7 @@ export class DefaultPackageManager implements PackageManager {
 		}
 
 		// User extensions from ~/.pi/agent/
+		// 下面是查找用户目录下的资源
 		addResources(
 			"extensions",
 			collectAutoExtensionEntries(userDirs.extensions),
@@ -2681,9 +2785,11 @@ export class DefaultPackageManager implements PackageManager {
 
 			try {
 				const stats = statSync(p);
+				// 如果是文件，直接返回结果
 				if (stats.isFile()) {
 					files.push(p);
 				} else if (stats.isDirectory()) {
+					// 如果是目录，向下找文件后放入结果
 					files.push(...collectResourceFiles(p, resourceType));
 				}
 			} catch {
@@ -2741,9 +2847,17 @@ export class DefaultPackageManager implements PackageManager {
 				enabled,
 				metadata,
 			}));
+			// 按照优先级进行排序，优先级算法：
+			// project + local = 0
+			// project + otherSource = 1
+			// user + local = 2
+			// user + otherSource = 3
+			// scope:package = 4
+			// source:builtin = 5
 			resolved.sort((a, b) => resourcePrecedenceRank(a.metadata) - resourcePrecedenceRank(b.metadata));
 
 			const seen = new Set<string>();
+			// 解析软链接或者符号引用，将实际指向同一个文件的多个路径过滤为优先级最高的那个
 			return resolved.filter((entry) => {
 				const canonicalPath = canonicalizePath(entry.path);
 				if (seen.has(canonicalPath)) return false;
@@ -2752,6 +2866,7 @@ export class DefaultPackageManager implements PackageManager {
 			});
 		};
 
+		// 将所有资源类型的map都映射成ResolvedResource数组返回
 		return {
 			extensions: mapToResolved(accumulator.extensions),
 			skills: mapToResolved(accumulator.skills),

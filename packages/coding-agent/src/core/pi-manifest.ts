@@ -16,12 +16,15 @@ function isObject(value: unknown): value is Record<string, unknown> {
 
 export function readPiManifest(packageJsonPath: string): PiManifest | null {
 	try {
+		// 读取包下的package.json文件的内容
 		const pkg: unknown = JSON.parse(stripBom(readFileSync(packageJsonPath, "utf-8")));
+		// 找到pi属性
 		if (!isObject(pkg) || !isObject(pkg.pi)) {
 			return null;
 		}
 
 		const manifest: PiManifest = {};
+		// 遍历各种资源，将每种资源配置的路径都加入manifest对应的数组中
 		for (const field of RESOURCE_FIELDS) {
 			const entries = pkg.pi[field];
 			if (Array.isArray(entries) && entries.every((entry) => typeof entry === "string")) {
