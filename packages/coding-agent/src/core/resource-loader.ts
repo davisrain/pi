@@ -129,26 +129,35 @@ function omitReplacedExtensions(
 	extensions: Extension[],
 	warnings?: Array<{ path: string; warning: string }>,
 ): Extension[] {
+	// 声明一个函数将所有extension里面注册的tools commands flags收集起来
 	const names = (extension: Extension) => [
 		...[...extension.tools.keys()].map((name) => `tool:${name}`),
 		...[...extension.commands.keys()].map((name) => `command:${name}`),
 		...[...extension.flags.keys()].map((name) => `flag:${name}`),
 	];
+	// 将所有不可替代的extension里面的tool command flag都转换成map
 	const taken = new Map(
 		extensions
 			.filter((extension) => !extension.replaceable)
 			.flatMap((extension) => names(extension).map((name) => [name, extension] as const)),
 	);
 	return extensions.filter((extension) => {
+		// 如果extension不是可替代的，直接返回true，保留
 		if (!extension.replaceable) return true;
+		// 对于可替代的extension，遍历它的注册的每个tools commands flags，尝试去找到和它注册过同样内容的extension，如果存在的话，返回这个name和extension
 		const replacement = names(extension)
 			.map((name) => ({ name, extension: taken.get(name) }))
 			.find((value): value is { name: string; extension: Extension } => value.extension !== undefined);
+		// 如果不存在，也保留
 		if (!replacement) return true;
+		// 如果和这个可替代的extension还是内置的
 		if (extension.path.startsWith(BUILTIN_PATH_PREFIX)) {
 			const builtinName = extension.path.slice(BUILTIN_PATH_PREFIX.length);
+			// 找到重复配置的类型和名称
 			const [kind, rawName] = replacement.name.split(":", 2);
+			// 转换成对应的名称
 			const registeredName = kind === "command" ? `/${rawName}` : kind === "flag" ? `--${rawName}` : rawName;
+			// 然后添加一个告警
 			warnings?.push({
 				path: extension.path,
 				warning: `Extension ${replacement.extension.path} registers ${kind} \`${registeredName}\`, so built-in extension \`${builtinName}\` was not loaded. To use \`${builtinName}\`, run \`pi config\` and make sure it is enabled under Built-in extensions, then disable or remove the existing extension. We recommend only having one or the other loaded at a time.`,
@@ -516,9 +525,9 @@ export class DefaultResourceLoader implements ResourceLoader {
 	async loadProjectTrustExtensions(): Promise<LoadExtensionsResult> {
 		// Force untrusted project settings for the bootstrap pass. This keeps project-local
 		// extensions/packages out while still loading user/global and temporary CLI extensions.
-		// 先将项目信任标识设置为false，这样只加载用户或者全局的扩展
+		// 先将项目信任标识设置为false，这样只加载用户和cli级别的扩展
 		this.settingsManager.setProjectTrusted(false);
-		// 此时只会加载到全局的配置
+		// 重新加载配置文件，此时只会加载到user级别的配置
 		await this.settingsManager.reload();
 		// 加载当前的扩展集合
 		return this.loadCurrentExtensionSet({ includeInlineFactories: true });
@@ -534,11 +543,14 @@ export class DefaultResourceLoader implements ResourceLoader {
 		}
 
 		let preTrustExtensions: LoadExtensionsResult | undefined;
-		// 可选的项目信任检查，先决定哪些项目资源能加载
+		// 如果传入了项目信任检查函数，那么就需要先加载user、cli等层级的projectTrust相关的扩展。
+		// 因为判断一个项目是否可信，可以用extensions来扩展行为，但此时又不能加载全部的包含project的扩展，因为此时还没有信任项目。
+		// 所以需要单独加载user cli等层级的扩展来做projectTrust的判定。
 		if (options?.resolveProjectTrust) {
-			// 加载可参与信任判断的扩展 todo 这块分支逻辑稍后再看
+			// 加载可参与项目信任判断的扩展
 			preTrustExtensions = await this.loadProjectTrustExtensions();
-			// 调用外部传入的信任判断函数
+			// 调用外部传入的信任判断函数，判断出项目是否可信。
+			// 这里会传入extensionsResult，因为extension会添加project_trust类型的handler，但此时加载的extension都是将project_trust设置为false之后加载的
 			const projectTrusted = await options.resolveProjectTrust({ extensionsResult: preTrustExtensions });
 			// 将结果更新回settingsManager中
 			this.settingsManager.setProjectTrusted(projectTrusted);
@@ -613,18 +625,23 @@ export class DefaultResourceLoader implements ResourceLoader {
 
 		// 用于检查扩展所属包的依赖声明，提醒包作者不要重复安装pi已经提供的运行时依赖
 		const packageWarnings = collectExtensionPackageWarnings(extensionPaths, metadataByPath);
-		//
+		// 加载最终的用户这个项目的extensions，将前面加载的preTrustExtensions的结果也传入
 		const extensionsResult = await this.loadFinalExtensionSet(extensionPaths, preTrustExtensions);
 		mergeExtensionWarnings(extensionsResult, packageWarnings);
+		// 遍历从cli传入的extension路径
 		for (const p of this.additionalExtensionPaths) {
+			// 如果是本地路径的话
 			if (isLocalPath(p)) {
+				// 解析之后如果发现路径不存在，添加告警到extensionsResult的errors中
 				const resolved = this.resolveResourcePath(p);
 				if (!existsSync(resolved)) {
 					extensionsResult.errors.push({ path: resolved, error: `Extension path does not exist: ${resolved}` });
 				}
 			}
 		}
+		// 如果存在extensionsOverride这个重写函数，那么调用它重写扩展结果
 		this.extensionsResult = this.extensionsOverride ? this.extensionsOverride(extensionsResult) : extensionsResult;
+		//
 		this.applyExtensionSourceInfo(this.extensionsResult.extensions, metadataByPath);
 
 		const skillPaths = this.noSkills
@@ -709,36 +726,50 @@ export class DefaultResourceLoader implements ResourceLoader {
 	}
 
 	private async loadCurrentExtensionSet(options: { includeInlineFactories: boolean }): Promise<LoadExtensionsResult> {
+		// 解析资源路径
 		const resolvedPaths = await this.packageManager.resolve();
+		// 解析cli传入的资源路径
 		const cliExtensionPaths = await this.packageManager.resolveExtensionSources(this.additionalExtensionPaths, {
 			temporary: true,
 		});
+		// 找出资源里面启用的extensions
 		const enabledExtensions = resolvedPaths.extensions.filter((r) => r.enabled).map((r) => r.path);
 		const cliEnabledExtensions = cliExtensionPaths.extensions.filter((r) => r.enabled).map((r) => r.path);
 		// Built-in extensions wait for the final pass: project settings can disable them, and a loaded
 		// extension cannot be unloaded.
+		// 合并extensions并且将builtin的过滤掉，projectTrust的这次加载extension不包括builtin的原因是：builtin可以被project settings给启用或者过滤，这里要完全排除project配置的影响
 		const extensionPaths = (
 			this.noExtensions ? cliEnabledExtensions : this.mergePaths(cliEnabledExtensions, enabledExtensions)
 		).filter((path) => !path.startsWith(BUILTIN_PATH_PREFIX));
+		// 构建metadata的map
 		const metadataByPath = new Map(
 			[...resolvedPaths.extensions, ...cliExtensionPaths.extensions].map((resource) => [
 				resource.path,
 				resource.metadata,
 			]),
 		);
+		// 生成package的依赖冲突的警告
 		const packageWarnings = collectExtensionPackageWarnings(extensionPaths, metadataByPath);
+		// 根据extensions的路径加载扩展，最终导入所有路径上的ts或者js文件，执行其默认导入的函数，然后结果放入extension数组中或者extensionRuntime中
 		const extensionsResult = await loadExtensionsCached(extensionPaths, this.cwd, this.eventBus);
+		// 合并警告消息
 		mergeExtensionWarnings(extensionsResult, packageWarnings);
+		// 如果入参里面不包含内联的extensionFactory了，直接将结果返回
 		if (!options.includeInlineFactories) {
 			return extensionsResult;
 		}
 
+		// 加载入参options传入的inline的extensionFactory，这里把runtime传入是因为加载extension的时候会往共享runtime里面存入东西
 		const inlineExtensions = await this.loadExtensionFactories(extensionsResult.runtime);
+		// 合并inline extension的结果
 		extensionsResult.extensions.push(...inlineExtensions.extensions);
 		extensionsResult.errors.push(...inlineExtensions.errors);
 		const replacementWarnings: Array<{ path: string; warning: string }> = [];
+		// 如果有别的extension注册了可被替代的内置的extension注册的tools commands flags等东西，那这个可被替代的extension就不生效了
 		extensionsResult.extensions = omitReplacedExtensions(extensionsResult.extensions, replacementWarnings);
+		// 合并告警消息
 		mergeExtensionWarnings(extensionsResult, replacementWarnings);
+		// 返回最终的extensionResult
 		return extensionsResult;
 	}
 
@@ -748,20 +779,25 @@ export class DefaultResourceLoader implements ResourceLoader {
 
 	/** Load extension paths: files from disk and `builtin:<name>` paths from the built-in extensions. */
 	private async loadExtensionPaths(paths: string[], runtime?: ExtensionRuntime): Promise<LoadExtensionsResult> {
+		// 声明一个函数来判断是否是builtin的extension
 		const isBuiltinPath = (path: string) => path.startsWith(BUILTIN_PATH_PREFIX);
+		// 加载除了builtin的其他的extension
 		const result = await loadExtensionsCached(
 			paths.filter((path) => !isBuiltinPath(path)),
 			this.cwd,
 			this.eventBus,
 			runtime,
 		);
+		// 对于是builtin的extension
 		for (const path of paths.filter(isBuiltinPath)) {
+			// 先尝试去builtinExtensions里面查找，如果找不到，添加异常信息
 			const builtin = this.builtinExtensions.get(path.slice(BUILTIN_PATH_PREFIX.length));
 			if (!builtin) {
 				result.errors.push({ path, error: `Unknown built-in extension: ${path}` });
 				continue;
 			}
 			try {
+				// 找到了直接使用内置的factory加载
 				const extension = await loadExtensionFromFactory(
 					builtin.factory,
 					this.cwd,
@@ -769,8 +805,10 @@ export class DefaultResourceLoader implements ResourceLoader {
 					result.runtime,
 					path,
 				);
+				// 设置extension的hidden和replaceable属性
 				extension.hidden = true;
 				extension.replaceable = builtin.replaceable === true;
+				// 添加到结果数组中
 				result.extensions.push(extension);
 			} catch (error) {
 				result.errors.push({ path, error: error instanceof Error ? error.message : "failed to load extension" });
@@ -784,41 +822,55 @@ export class DefaultResourceLoader implements ResourceLoader {
 		preTrustExtensions: LoadExtensionsResult | undefined,
 	): Promise<LoadExtensionsResult> {
 		// Without a pre-trust pass nothing is preloaded, and inline extensions load here.
+		// 如果提前加载了pre-trust的extensions
 		const preloaded = preTrustExtensions?.extensions ?? [];
+		// 从里面筛选出不是inline的那些extension，并且以resolvedPath为key构建成map
 		const preloadedByPath = new Map(
 			preloaded
 				.filter((extension) => !extension.path.startsWith("<inline:"))
 				.map((extension) => [extension.resolvedPath, extension]),
 		);
+		// 从失败的preload的extensions中找出其对应的path
 		const failedPreloadPaths = new Set(
 			(preTrustExtensions?.errors ?? []).map((error) => this.resolveExtensionLoadPath(error.path)),
 		);
+		// 计算出剩余还要load的extension有哪些
 		const remainingPaths = extensionPaths.filter((path) => {
 			const resolvedPath = this.resolveExtensionLoadPath(path);
 			return !preloadedByPath.has(resolvedPath) && !failedPreloadPaths.has(resolvedPath);
 		});
+		// 加载剩余的还没加载的extensions
 		const remainingExtensions = await this.loadExtensionPaths(remainingPaths, preTrustExtensions?.runtime);
+		// 创建一个以path为key的已经加载完成的extension的map
 		const loadedByPath = new Map(preloadedByPath);
 		for (const extension of remainingExtensions.extensions) {
 			loadedByPath.set(extension.resolvedPath, extension);
 		}
 
+		// 获取inline类型的extensions，如果preTrust有，直接从里面获取，否则直接加载
 		const inlineExtensions = preTrustExtensions
 			? { extensions: preloaded.filter((extension) => extension.path.startsWith("<inline:")), errors: [] }
 			: await this.loadExtensionFactories(remainingExtensions.runtime);
+		// 获取不包含inline类型的extensions的数组
 		const orderedExtensions = extensionPaths
 			.map((path) => loadedByPath.get(this.resolveExtensionLoadPath(path)))
 			.filter((extension): extension is Extension => extension !== undefined);
+		// 然后把inline类型的extensions放在最后，相当于进行了优先级的排序
 		orderedExtensions.push(...inlineExtensions.extensions);
 
 		const replacementWarnings: Array<{ path: string; warning: string }> = [];
 		const extensionsResult: LoadExtensionsResult = {
+			// 然后重新计算要忽略的builtin的inline的extension，并且将收集告警
 			extensions: omitReplacedExtensions(orderedExtensions, replacementWarnings),
+			// 将错误信息整合
 			errors: [...(preTrustExtensions?.errors ?? []), ...remainingExtensions.errors, ...inlineExtensions.errors],
+			// 将告警信息整合
 			warnings: [...(preTrustExtensions?.warnings ?? []), ...(remainingExtensions.warnings ?? [])],
 			runtime: remainingExtensions.runtime,
 		};
+		// 将replacement的告警信息合并进来
 		mergeExtensionWarnings(extensionsResult, replacementWarnings);
+		// 对extensions做的扩展进行冲突判断，将结果添加到扩展结果的errors里面
 		this.addExtensionConflictDiagnostics(extensionsResult);
 		return extensionsResult;
 	}
@@ -1180,12 +1232,18 @@ export class DefaultResourceLoader implements ResourceLoader {
 		const extensions: Extension[] = [];
 		const errors: Array<{ path: string; error: string }> = [];
 
+		// 遍历从构建resourceLoader的入参options里面传入的inline的extensionFactories
 		for (const [index, input] of this.extensionFactories.entries()) {
+			// 如果类型不是函数的话，说明是有名称的ExtensionFactory
 			const isNamed = typeof input !== "function";
+			// 根据是否有名称再次取到对应的ExtensionFactory
 			const factory = isNamed ? input.factory : input;
+			// 构建extensionPath，使用<inline:name or index>的格式
 			const extensionPath = `<inline:${isNamed ? input.name : index + 1}>`;
 			try {
+				// 从extensionFactory里面加载extension
 				const extension = await loadExtensionFromFactory(factory, this.cwd, this.eventBus, runtime, extensionPath);
+				// 设置extension的其他属性，然后将其放入结果数组
 				extension.hidden = isNamed && input.hidden;
 				extension.replaceable = isNamed && input.replaceable === true;
 				extensions.push(extension);
@@ -1292,6 +1350,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 		const conflicts: Array<{ path: string; message: string }> = [];
 
 		// Track which extension registered each tool and flag
+		// 只判断tool和flag
 		const toolOwners = new Map<string, string>();
 		const flagOwners = new Map<string, string>();
 

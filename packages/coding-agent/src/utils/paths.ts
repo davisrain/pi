@@ -75,16 +75,20 @@ export function normalizeWindowsShellPath(filePath: string): string {
 
 export function normalizePath(input: string, options: PathInputOptions = {}): string {
 	let normalized = options.trim ? input.trim() : input;
+	// 将特殊的unicode空格替换成普通空格
 	if (options.normalizeUnicodeSpaces) {
 		normalized = normalized.replace(UNICODE_SPACES, " ");
 	}
+	// 去掉开头的@
 	if (options.stripAtPrefix && normalized.startsWith("@")) {
 		normalized = normalized.slice(1);
 	}
+	// 如果平台是win32，转换成windows对应的路径
 	if (process.platform === "win32") {
 		normalized = normalizeWindowsShellPath(normalized);
 	}
 
+	// 将~目录展开为home路径
 	if (options.expandTilde ?? true) {
 		const home = options.homeDir ?? homedir();
 		if (normalized === "~") return home;
@@ -93,6 +97,7 @@ export function normalizePath(input: string, options: PathInputOptions = {}): st
 		}
 	}
 
+	// 将文件url转换成path格式
 	if (/^file:\/\//.test(normalized)) {
 		return fileURLToPath(normalized);
 	}
@@ -101,8 +106,11 @@ export function normalizePath(input: string, options: PathInputOptions = {}): st
 }
 
 export function resolvePath(input: string, baseDir: string = process.cwd(), options: PathInputOptions = {}): string {
+	// 先规范化路径，将类似~解析成home路径
 	const normalized = normalizePath(input, options);
+	// 继续规范化baseDir
 	const normalizedBaseDir = normalizePath(baseDir);
+	// 如果传入的路径已经是绝对路径了，直接返回。否则拼接上baseDir返回
 	return isAbsolute(normalized) ? nodeResolvePath(normalized) : nodeResolvePath(normalizedBaseDir, normalized);
 }
 

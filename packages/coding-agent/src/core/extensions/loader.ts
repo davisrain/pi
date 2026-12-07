@@ -142,10 +142,12 @@ export function clearExtensionCache(): void {
 
 function useExtensionCacheCwd(cwd: string): ExtensionCacheToken {
 	const resolvedCwd = resolvePath(cwd);
+	// 如果本次传入的cwd路径和已经缓存的不一致，那么清空缓存
 	if (extensionCacheCwd !== undefined && extensionCacheCwd !== resolvedCwd) {
 		clearExtensionCache();
 	}
 	extensionCacheCwd = resolvedCwd;
+	// 创建缓存标识
 	return { cwd: resolvedCwd, generation: extensionCacheGeneration };
 }
 
@@ -249,15 +251,20 @@ function createExtensionAPI(
 	const pendingFlagValues = new Map<string, boolean | string>();
 	const pendingRuntimeChanges: Array<() => void> = [];
 	const loadingUnsubscribers: Array<() => void> = [];
+	// 先声明整个执行过程的状态，初始化状态为loading
 	let state: "loading" | "active" | "failed" = "loading";
+	// 阻止两类旧API继续使用：1、当前扩展初始化失败 2、所属的runtime已因重载或会话替换而失效
 	const assertActive = () => {
 		if (state === "failed") {
 			throw new Error(`Extension "${extension.path}" failed to load and its API is no longer active.`);
 		}
 		runtime.assertActive();
 	};
+	// 当修改runtime的时候，把change函数延迟到commit之后来执行，因此将change函数放入到pendingRuntimeChanges数组中。
+	// 因为这是对共享runtime的修改，就算后续注册失败抛出异常也无法回滚，会影响到其他扩展或者会话
 	const applyRuntimeChange = (change: () => void) => {
 		if (state === "loading") pendingRuntimeChanges.push(change);
+		// 加载成功之后，api仍然可能被调用，如果状态已经是active了，直接修改runtime
 		else change();
 	};
 	const clearPending = () => {
@@ -266,15 +273,20 @@ function createExtensionAPI(
 		loadingUnsubscribers.length = 0;
 	};
 
+	// 创建一个api对象
 	const api = {
 		// Registration methods - write to extension
+		// 注册不同阶段的钩子函数
 		on(event: string, handler: HandlerFn): () => void {
+			// 判断是否是启用状态
 			assertActive();
+			// 将handler放入到对应event的数组里面
 			const registeredHandler: HandlerFn = (...args) => handler(...args);
 			const list = extension.handlers.get(event) ?? [];
 			list.push(registeredHandler);
 			extension.handlers.set(event, list);
 
+			// 返回的是从extension里面删除handler的函数
 			return () => {
 				const handlers = extension.handlers.get(event);
 				if (!handlers) return;
@@ -285,22 +297,28 @@ function createExtensionAPI(
 			};
 		},
 
+		// 注册工具
 		registerTool(tool: ToolDefinition): void {
 			assertActive();
+			// 校验工具的参数
 			if (typeof tool.parameters !== "object" || tool.parameters === null || Array.isArray(tool.parameters)) {
 				throw new Error(
 					`Tool "${tool.name}" registered by extension "${extension.path}" must define an object parameter schema.`,
 				);
 			}
+			// 更新extension里面的工具
 			extension.tools.set(tool.name, {
 				definition: tool,
 				sourceInfo: extension.sourceInfo,
 			});
+			// 调用runtime的刷新工具的方法
 			runtime.refreshTools();
 		},
 
+		// 注册命令行，注册用户输入的斜杠命令
 		registerCommand(name: string, options: Omit<RegisteredCommand, "name" | "sourceInfo">): void {
 			assertActive();
+			// 更新extension里面的commands
 			extension.commands.set(name, {
 				name,
 				sourceInfo: extension.sourceInfo,
@@ -308,6 +326,7 @@ function createExtensionAPI(
 			});
 		},
 
+		// 注册交互界面的键盘快捷键及其处理函数
 		registerShortcut(
 			shortcut: KeyId,
 			options: {
@@ -316,9 +335,11 @@ function createExtensionAPI(
 			},
 		): void {
 			assertActive();
+			// 注册快捷方式
 			extension.shortcuts.set(shortcut, { shortcut, extensionPath: extension.path, ...options });
 		},
 
+		// 声明扩展支持的cli参数，支持boolean 和 string两种类型及默认值
 		registerFlag(
 			name: string,
 			options: { description?: string; type: "boolean" | "string"; default?: boolean | string },
@@ -329,7 +350,10 @@ function createExtensionAPI(
 					`Invalid default for flag "${name}": expected ${options.type}, got ${typeof options.default}`,
 				);
 			}
+			// 这里一半直接写，一半暂存
+			// 保存flag定义：名称、类型、描述
 			extension.flags.set(name, { name, extensionPath: extension.path, ...options });
+			// 保存flag的实际值，由共享runtime管理
 			if (options.default !== undefined && !runtime.flagValues.has(name)) {
 				if (state === "loading") {
 					if (!pendingFlagValues.has(name)) pendingFlagValues.set(name, options.default);
@@ -337,18 +361,23 @@ function createExtensionAPI(
 					runtime.flagValues.set(name, options.default);
 				}
 			}
+			// 这样，初始化失败的扩展不会把默认值留在共享环境中
+			// 但初始化期间可能需要读取刚注册的默认值
 		},
 
+		// 为某类自定义消息注册显示组件，通常配合sendMessage使用
 		registerMessageRenderer<T>(customType: string, renderer: MessageRenderer<T>): void {
 			assertActive();
 			extension.messageRenderers.set(customType, renderer as MessageRenderer);
 		},
 
+		// 在交互界面渲染用户、助手本文或思考内容前，转换markdown字符串
 		registerMarkdownTransformer(transformer: MarkdownTransformer): void {
 			assertActive();
 			extension.markdownTransformer = transformer;
 		},
 
+		// 为某类自定义会话entry注册显示组件，通常配合appendEntry使用
 		registerEntryRenderer<T>(customType: string, renderer: EntryRenderer<T>): void {
 			assertActive();
 			extension.entryRenderers ??= new Map();
@@ -356,6 +385,7 @@ function createExtensionAPI(
 		},
 
 		// Flag access - checks extension registered it, reads from runtime
+		// 访问flag，检查extension是否注册过了它，以及从runtime中读取
 		getFlag(name: string): boolean | string | undefined {
 			assertActive();
 			if (!extension.flags.has(name)) return undefined;
@@ -363,36 +393,43 @@ function createExtensionAPI(
 		},
 
 		// Action methods - delegate to shared runtime
+		// 委托给共享的runtime，发送消息，发送的是自定义消息
 		sendMessage(message, options): void {
 			assertActive();
 			runtime.sendMessage(message, options);
 		},
 
+		// 发送用户消息
 		sendUserMessage(content, options): void {
 			assertActive();
 			runtime.sendUserMessage(content, options);
 		},
 
+		// 添加entry，扩展自己的持久化数据
 		appendEntry(customType: string, data?: unknown): void {
 			assertActive();
 			runtime.appendEntry(customType, data);
 		},
 
+		// 设置会话名称
 		setSessionName(name: string): void {
 			assertActive();
 			runtime.setSessionName(name);
 		},
 
+		// 获取会话名称
 		getSessionName(): string | undefined {
 			assertActive();
 			return runtime.getSessionName();
 		},
 
+		// 给某个会话entry设置书签式标签
 		setLabel(entryId: string, label: string | undefined): void {
 			assertActive();
 			runtime.setLabel(entryId, label);
 		},
 
+		// 执行外部程序
 		exec(command: string, args: string[], options?: ExecOptions) {
 			assertActive();
 			return execCommand(command, args, options?.cwd ?? cwd, options);
@@ -438,6 +475,7 @@ function createExtensionAPI(
 			runtime.setThinkingLevel(level);
 		},
 
+		// 注册原生provider对象
 		registerProvider(providerOrName: Provider | string, config?: ProviderConfig) {
 			assertActive();
 			if (typeof providerOrName === "string") {
@@ -453,6 +491,7 @@ function createExtensionAPI(
 			applyRuntimeChange(() => runtime.unregisterProvider(name, extension.path));
 		},
 
+		// 注册mcp server
 		registerMcpServer(name: string, config: McpServerConfig) {
 			assertActive();
 			const validated = validateMcpServerConfig(name, config);
@@ -477,6 +516,7 @@ function createExtensionAPI(
 			return runtime.mcpServers.list();
 		},
 
+		// 虚拟模型注册
 		registerVirtualModel<TState>(model: ExtensionVirtualModel<TState>) {
 			assertActive();
 			// Routing runs after the runner binds, so the context is created per request. The state
@@ -498,6 +538,7 @@ function createExtensionAPI(
 				assertActive();
 				eventBus.emit(channel, data);
 			},
+			// 给事件总线注册handler，然后将取消函数给保存起来
 			on(channel, handler) {
 				assertActive();
 				const unsubscribe = runtime.trackEventBusSubscription(eventBus.on(channel, handler));
@@ -509,6 +550,7 @@ function createExtensionAPI(
 
 	return {
 		api,
+		// 提交函数，将pending的flagValues或者changes都应用了，并且将状态改为active
 		commit: () => {
 			if (state !== "loading") return;
 			runtime.assertActive();
@@ -519,6 +561,7 @@ function createExtensionAPI(
 			state = "active";
 			clearPending();
 		},
+		// 将状态改为failed，并且取消事件总线的订阅以及清理pending
 		discard: () => {
 			if (state !== "loading") return;
 			state = "failed";
@@ -537,32 +580,42 @@ function isCurrentCacheToken(cacheToken: ExtensionCacheToken | undefined): cache
 }
 
 async function loadExtensionModule(extensionPath: string, cacheToken?: ExtensionCacheToken) {
+	// 如果传入的cacheToken正好是当前缓存的cacheToken
 	if (isCurrentCacheToken(cacheToken)) {
+		// 直接尝试从缓存里面获取factory并返回
 		const cachedFactory = extensionCache.get(extensionPath);
 		if (cachedFactory) {
 			return cachedFactory;
 		}
 	}
 
+	// 获取jiti的createJiti函数
 	const createJitiImpl = await getCreateJiti();
 	// Compiled binaries and the bundled Node distribution use embedded modules.
 	// Source TypeScript reuses host modules and root tsconfig paths. Unbundled
 	// Node builds use dist aliases and do not need the bundled virtual modules.
+	// 根据pi启动的模式来决定创建jiti的参数
 	const resolutionOptions = usesEmbeddedModules
 		? { virtualModules: await getVirtualModules(), tryNative: false }
 		: isTypeScriptSourceRuntime
 			? { virtualModules: await getVirtualModules(), tsconfigPaths: true }
 			: { alias: getAliases() };
+	// 创建jiti
 	const jiti = createJitiImpl(import.meta.url, {
 		moduleCache: false,
 		...resolutionOptions,
 	});
 
+	// 使用jiti导入ts或者js文件，default为true表示获取模块的默认导出
+	// 注意，导入模块会执行模块顶层代码，但不会自动调用默认导出的函数
 	const module = await jiti.import(extensionPath, { default: true });
+	// 默认导出的函数必须是传入ExtensionAPI，返回void的函数
 	const factory = module as ExtensionFactory;
+	// 如果默认导出的不是函数，直接返回undefined
 	if (typeof factory !== "function") {
 		return undefined;
 	}
+	// 如果是函数的话，且缓存标识仍然有效，就写入缓存
 	if (isCurrentCacheToken(cacheToken)) {
 		extensionCache.set(extensionPath, factory);
 	}
@@ -573,9 +626,12 @@ async function loadExtensionModule(extensionPath: string, cacheToken?: Extension
  * Create an Extension object with empty collections.
  */
 function createExtension(extensionPath: string, resolvedPath: string): Extension {
+	// 从extensionPath中获取对应的source来源，比如builtin:或者<inline:name>这种格式，获取到builtin和inline，如果都不是，使用local
 	const source = getSyntheticPathSource(extensionPath) ?? "local";
+	// 获取扩展所在的目录，如果是合成路径，就不管了
 	const baseDir = isSyntheticPath(extensionPath) ? undefined : path.dirname(resolvedPath);
 
+	// 创建一个Extension对象
 	return {
 		path: extensionPath,
 		resolvedPath,
@@ -598,12 +654,18 @@ async function initializeExtension(
 	eventBus: EventBus,
 	runtime: ExtensionRuntime,
 ): Promise<Extension> {
+	// 创建一个空的Extension对象
 	const extension = createExtension(extensionPath, resolvedPath);
+	// 创建一个ExtensionApi对象，这里应该是用的命令模式，将执行逻辑和接收者绑定在一起，和执行者进行解耦。
+	// extension就是接收者，extensionFactory是执行者
 	const load = createExtensionAPI(extension, runtime, cwd, eventBus);
 	try {
+		// 调用ExtensionFactory函数
 		await factory(load.api);
+		// 然后调用load的commit方法，将pending的flagValues和changes都提交了
 		load.commit();
 	} catch (error) {
+		// 出现异常调用load的discard方法
 		load.discard();
 		throw error;
 	}
@@ -618,17 +680,22 @@ async function loadExtension(
 	runtime: ExtensionRuntime,
 	cacheToken?: ExtensionCacheToken,
 ): Promise<{ extension: Extension | null; error: string | null }> {
+	// 解析扩展的路径
 	const resolvedPath = resolvePath(extensionPath, cwd, { normalizeUnicodeSpaces: true });
 
 	try {
+		// 加载扩展的factory函数
 		const factory = await loadExtensionModule(resolvedPath, cacheToken);
 		time(`${extensionPath} module import`, "extensions");
+		// 如果扩展factory不存在，返回null并附带错误信息
 		if (!factory) {
 			return { extension: null, error: `Extension does not export a valid factory function: ${extensionPath}` };
 		}
 
+		// 调用factory初始化扩展
 		const extension = await initializeExtension(factory, extensionPath, resolvedPath, cwd, eventBus, runtime);
 
+		// 返回扩展
 		return { extension, error: null };
 	} catch (err) {
 		const message = err instanceof Error ? err.message : String(err);
@@ -663,12 +730,17 @@ async function loadExtensionsInternal(
 	const extensions: Extension[] = [];
 	const errors: Array<{ path: string; error: string }> = [];
 	const warnings: Array<{ path: string; warning: string }> = [];
+	// 如果要使用缓存，根据cwd准备缓存标识
 	const cacheToken = useCache ? useExtensionCacheCwd(cwd) : undefined;
 	const resolvedCwd = cacheToken?.cwd ?? resolvePath(cwd);
+	// eventBus没传就新建一个
 	const resolvedEventBus = eventBus ?? createEventBus();
+	// runtime没传就新建
 	const resolvedRuntime = runtime ?? createExtensionRuntime();
 
+	// 依次遍历要加载的扩展路径
 	for (const extPath of paths) {
+		// 加载扩展
 		const { extension, error } = await loadExtension(
 			extPath,
 			resolvedCwd,
@@ -677,16 +749,19 @@ async function loadExtensionsInternal(
 			cacheToken,
 		);
 
+		// 如果出现错误，收集到errors数组里面
 		if (error) {
 			errors.push({ path: extPath, error });
 			continue;
 		}
 
+		// 加载成功放入到extensions数组里面
 		if (extension) {
 			extensions.push(extension);
 		}
 	}
 
+	// 返回加载后的结果
 	return {
 		extensions,
 		errors,
